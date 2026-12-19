@@ -1,0 +1,9 @@
+node_modules/
+dist/
+dist-release/
+dist-smoke/
+*.zip
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

@@ -1,0 +1,292 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createEngine } from '../src/core/engine.mjs';
+import { CATEGORIES, OPT_IN_RULES, DEFAULT_RULE_COUNT } from '../src/core/registry.mjs';
+import { normalizeConfig } from '../src/config/schema.mjs';
+
+test('Rule modules, category gating, and ReDoS performance guard', async (t) => {
+  const mk = (patch = {}) => createEngine(normalizeConfig({ rawCache: { enabled: false }, ...patch }), { homeDir: '/home/dev' });
+
+  await t.test('registry exposes 8 categories and 64 default + 1 opt-in rules', () => {
+    assert.equal(CATEGORIES.length, 8);
+    assert.equal(DEFAULT_RULE_COUNT, 64);
+    assert.equal(OPT_IN_RULES.length, 1);
+    assert.equal(OPT_IN_RULES[0].id, 'hidden-unicode');
+  });
+
+  await t.test('terminal + opt-in hidden-unicode gating works cleanly', () => {
+    const sample = '\uFEFF\x1b[31mERR\x1b[0m  col1     col2\nHello\u200BWorld\n';
+    const def = mk().process(sample);
+    assert.ok(def.rules.includes('ansi'));
+    assert.ok(!def.rules.includes('hidden-unicode'));
+
+    const opt = mk({ rules: { enabled: ['hidden-unicode'] } }).process(sample);
+    assert.ok(opt.rules.includes('hidden-unicode'));
+    assert.ok(opt.text.includes('⟨U+200B⟩'));
+
+    const offCat = mk({ categories: { disabled: ['terminal'] } }).process(sample);
+    assert.equal(offCat.text, sample);
+  });
+
+  await t.test('paths_dicts: path-tree compresses find listings with zero dropped files', () => {
+    const files = Array.from({ length: 8 }, (_, i) => `./src/main/kotlin/app/File${i}.kt`);
+    const r = mk({ mode: 'lossless' }).process(files.join('\n') + '\n');
+    assert.ok(r.rules.includes('path-tree'));
+    for (let i = 0; i < 8; i++) assert.ok(r.text.includes(`File${i}.kt`), `missing File${i}.kt`);
+  });
+
+  await t.test('structured_data: json-table converts homogeneous arrays in smart and preserves falsy values', () => {
+    const arr = Array.from({ length: 8 }, (_, i) => ({ id: i, flag: i % 2 === 0, note: i === 0 ? null : i === 1 ? '' : `n${i}` }));
+    const r = mk({ mode: 'smart' }).process(JSON.stringify(arr, null, 2) + '\n');
+    assert.ok(r.rules.includes('json-table'));
+    assert.ok(r.text.includes('false'));
+    assert.ok(r.text.includes('null'));
+  });
+
+  await t.test('paths_dicts: sym-dict avoids duplicate legends on mixed Maven/dotted prefixes', () => {
+    const lines = [
+      ...Array.from({ length: 12 }, (_, i) => `com.fasterxml.jackson.core.Node${i}`),
+      ...Array.from({ length: 12 }, (_, i) => `com.fasterxml.jackson:mod-${i}:2.15.0`)
+    ].join('\n') + '\n';
+    const r = mk({ mode: 'lossless' }).process(lines);
+    const matches = r.text.match(/com\.fasterxml\.jackson/g) || [];
+    assert.ok(matches.length <= 1 || r.text.includes('[$S1 ='), 'expected at most one legend entry for com.fasterxml.jackson');
+    const r2 = mk({ mode: 'lossless' }).process(r.text, { allowRefold: true });
+    assert.equal(r2.text, r.text, 'sym-dict must be idempotent');
+  });
+
+  await t.test('paths_dicts: csv-dict folds repeated cells and uniform ISO date prefix losslessly', () => {
+    const ua = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36';
+    const rows = [
+      'id,timestamp,action,user_agent',
+      ...Array.from({ length: 12 }, (_, i) => `${i + 1},2026-02-23T08:0${i % 10}:00Z,view,"${ua}"`)
+    ].join('\n') + '\n';
+    const r = mk({ mode: 'lossless' }).process(rows);
+    assert.ok(r.rules.includes('csv-dict'), `expected csv-dict, got ${r.rules}`);
+    assert.ok(r.text.includes('$C1='));
+    assert.ok(r.text.includes('col(timestamp)=2026-02-23T*'));
+    const r2 = mk({ mode: 'lossless' }).process(r.text, { allowRefold: true });
+    assert.equal(r2.text, r.text, 'csv-dict must be idempotent');
+  });
+
+  await t.test('paths_dicts: prefix-group folds repeated prefixes and protects error lines', () => {
+    const lines = [
+      ...Array.from({ length: 8 }, (_, i) => `2026-01-01 10:00:00  1024 file_${i}.txt`),
+      '2026-01-01 10:00:00  ERROR failed to read secret.txt',
+      ...Array.from({ length: 8 }, (_, i) => `2026-01-01 10:00:00  2048 item_${i}.txt`)
+    ].join('\n') + '\n';
+    const r = mk({ mode: 'lossless' }).process(lines);
+    assert.ok(r.rules.includes('prefix-group'), `expected prefix-group, got ${r.rules}`);
+    assert.ok(r.text.includes('ERROR failed to read secret.txt'));
+    const r2 = mk({ mode: 'lossless' }).process(r.text, { allowRefold: true });
+    assert.equal(r2.text, r.text, 'prefix-group must be idempotent');
+  });
+
+  await t.test('logs_errors: access-log-hdr and git-log fold losslessly and smartly with idempotency', () => {
+    const access = Array.from(
+      { length: 10 },
+      (_, i) => `10.0.0.${i + 1} - - [23/Feb/2026:10:00:0${i % 10} +0000] "GET /api/items/${i} HTTP/1.1" 200 ${100 + i}`
+    ).join('\n') + '\n';
+    const ra = mk({ mode: 'lossless' }).process(access);
+    assert.ok(ra.rules.includes('access-log-hdr'), `expected access-log-hdr, got ${ra.rules}`);
+    assert.equal(mk({ mode: 'lossless' }).process(ra.text, { allowRefold: true }).text, ra.text);
+
+    const gitOne = [
+      ...Array.from({ length: 6 }, (_, i) => `a1b2c3${i} 2026-02-23 Ada Lovelace feat: item ${i}`),
+      ...Array.from({ length: 6 }, (_, i) => `d4e5f6${i} 2026-02-22 Grace Hopper fix: bug ${i}`)
+    ].join('\n') + '\n';
+    const rg = mk({ mode: 'lossless' }).process(gitOne);
+    assert.ok(rg.rules.includes('git-log'), `expected git-log, got ${rg.rules}`);
+    assert.equal(mk({ mode: 'lossless' }).process(rg.text, { allowRefold: true }).text, rg.text);
+  });
+
+  await t.test('structured_data: ndjson-table handles optional error fields and $date wrappers', () => {
+    const rows = Array.from({ length: 10 }, (_, i) =>
+      i === 5
+        ? JSON.stringify({ t: { $date: `2026-11-01T08:16:0${i}Z` }, level: 'error', msg: 'gateway down', code: 502 })
+        : JSON.stringify({ t: { $date: `2026-11-01T08:16:0${i}Z` }, level: 'info', msg: `handled request ${i}` })
+    ).join('\n') + '\n';
+    const r = mk({ mode: 'smart' }).process(rows);
+    assert.ok(r.rules.includes('ndjson-table'), `expected ndjson-table, got ${r.rules}`);
+    assert.ok(r.text.includes('502'));
+    assert.ok(r.text.includes('gateway down'));
+    assert.equal(mk({ mode: 'smart' }).process(r.text, { allowRefold: true }).text, r.text);
+  });
+
+  await t.test('builds_tests: folds pnpm/scp/docker pull/go download/pytest dots/jest PASS/clippy URLs', () => {
+    const sample = [
+      'Progress: resolved 100, reused 0, downloaded 10, added 10',
+      'Downloading @scope/pkg@1.0.0: 0.00 B/1.00 MB',
+      'Progress: resolved 100, reused 0, downloaded 50, added 50',
+      'Progress: resolved 100, reused 0, downloaded 100, added 100',
+      ...Array.from({ length: 6 }, (_, i) => `a1b2c3d${i}: Pulling fs layer`),
+      'ERROR: failed to pull image acme/app:latest',
+      ...Array.from({ length: 6 }, (_, i) => `go: downloading example.com/mod${i} v1.0.${i}`),
+      ...Array.from({ length: 6 }, (_, i) => `asset chunk${i}.js 12.${i} KiB [emitted]`),
+      ...Array.from({ length: 6 }, (_, i) => `tests/test_m${i}.py .......... [ ${i * 10}%]`),
+      'tests/test_fail.py ..F.. [ 90%]',
+      ...Array.from({ length: 6 }, (_, i) => `PASS src/m${i}.test.js`),
+      'FAIL src/bad.test.js'
+    ].join('\n') + '\n';
+    const r = mk({ mode: 'smart' }).process(sample);
+    assert.ok(r.rules.includes('block-progress'));
+    assert.ok(r.rules.includes('docker-buildkit'));
+    assert.ok(r.rules.includes('build-progress'));
+    assert.ok(r.rules.includes('pytest-passed'));
+    assert.ok(r.rules.includes('test-runners'));
+    assert.ok(r.text.includes('ERROR: failed to pull image acme/app:latest'));
+    assert.ok(r.text.includes('tests/test_fail.py ..F.. [ 90%]'));
+    assert.ok(r.text.includes('FAIL src/bad.test.js'));
+  });
+
+  await t.test('builds_tests & stacks_processes: Gradle tasks and Python vendor frames fold while keeping errors', () => {
+    const gradle = [
+      ...Array.from({ length: 12 }, (_, i) => `> Task :m${i}:compile UP-TO-DATE`),
+      '> Task :app:compile FAILED',
+      'e: Main.kt:9:1 Unresolved reference: missingFn',
+      'BUILD FAILED in 4s'
+    ].join('\n') + '\n';
+    const rg = mk().process(gradle);
+    assert.ok(rg.rules.includes('gradle-tasks'));
+    assert.ok(rg.text.includes('missingFn'));
+
+    const py = [
+      'Traceback (most recent call last):',
+      '  File "/opt/app/run.py", line 5, in main',
+      '    go()',
+      ...Array.from({ length: 6 }, (_, i) => `  File "/usr/lib/python3.12/site-packages/lib/f${i}.py", line ${i + 1}, in step\n    x()`),
+      'RuntimeError: unique_boom_42'
+    ].join('\n') + '\n';
+    const rp = mk().process(py);
+    assert.ok(rp.rules.includes('tb-vendor'));
+    assert.ok(rp.text.includes('unique_boom_42'));
+  });
+
+  await t.test('binary_re: hexdump zero runs & radare2 disasm opcodes fold without touching data pseudo-ops', () => {
+    const disasm = [
+      '0x0013b1ec  3f2303d5  paciasp',
+      '0x0013b1f0  ff0301d1  sub sp, sp, 0x40',
+      '0x0013b1f4  fd7b03a9  stp x29, x30, [sp, 0x30]',
+      '0x0013b1f8  fd030091  mov x29, sp',
+      '0x0013b1fc  00008052  mov w0, 0',
+      '0x0013b200  c0035fd6  ret',
+      '0x0013b204  deadbeef  .word 0xdeadbeef'
+    ].join('\n') + '\n';
+    const r = mk().process(disasm);
+    assert.ok(r.rules.includes('disasm-opcodes'));
+    assert.ok(r.text.includes('deadbeef'));
+  });
+
+  await t.test('ReDoS guard: 10k lines + 30k-space hostile line finishes well under 500ms', () => {
+    const engine = mk();
+    const warm = Array.from({ length: 200 }, (_, i) => `row ${i}   val ${i}`).join('\n') + '\n';
+    engine.process(warm);
+
+    const hostile = 'prefix' + ' '.repeat(30000) + 'suffix\n' + Array.from({ length: 10000 }, (_, i) => `item_${i}    value_${i}`).join('\n') + '\n';
+    const t0 = performance.now();
+    const r = engine.process(hostile);
+    const ms = performance.now() - t0;
+    assert.ok(r.changed);
+    assert.ok(ms < 500, `took ${ms.toFixed(1)}ms (>500ms)`);
+  });
+
+  await t.test('node --test runner, OpenCode blank-spaced grep, ls -la, web-clean, Python repr & compound diff+test outputs', () => {
+    // 1. node --test spec output (passing suites fold, failing assertions stay 100% intact)
+    const nodeTestOut = [
+      'npm notice run outfold@1.0.0 test',
+      'npm notice run node --test test/*.test.mjs',
+      '▶ Engine invariants',
+      '  ✔ determinism check (68.095781ms)',
+      '  ✔ idempotency check (11.624063ms)',
+      '  ✔ binary safety (0.431094ms)',
+      '✔ Engine invariants (89.743021ms)',
+      '▶ Failing suite',
+      '  ✖ broken case (3.1ms)',
+      '    AssertionError: 1 !== 2',
+      '✖ Failing suite (4.0ms)',
+      'ℹ tests 4',
+      'ℹ suites 2',
+      'ℹ pass 3',
+      'ℹ fail 1',
+      'ℹ cancelled 0',
+      'ℹ skipped 0',
+      'ℹ todo 0',
+      'ℹ duration_ms 95.5'
+    ].join('\n') + '\n';
+    const rNt = mk().process(nodeTestOut);
+    assert.ok(rNt.rules.includes('test-runners'));
+    assert.ok(rNt.text.includes('[3 passed]'));
+    assert.ok(rNt.text.includes('AssertionError: 1 !== 2'));
+    assert.ok(rNt.text.includes('[node:test: 3/4 passed, 1 failed in 0.10s]'));
+
+    // 2. OpenCode grep with single matches and blank lines between `Line N:`
+    const ocGrep = [
+      'Found 3 matches',
+      '/repo/src/A.kt:',
+      '  Line 10:  val x = 1',
+      '',
+      '  Line 20:  val y = 2',
+      '',
+      '/repo/src/B.kt:',
+      '  Line 99:  val z = 3'
+    ].join('\n') + '\n';
+    const rGrep = mk({ mode: 'lossless' }).process(ocGrep);
+    assert.ok(rGrep.rules.includes('grep-group'));
+    assert.ok(rGrep.text.includes('  10: val x = 1\n  20: val y = 2'));
+    assert.ok(rGrep.text.includes('  99: val z = 3'));
+
+    // 3. ls -la constant owner/group hoisting (lossless)
+    const lsOut = Array.from({ length: 7 }, (_, i) => `-rw-r--r--  1 deploy_user  deploy_group  ${1024 + i} Dec 18 12:0${i} file_${i}.mjs`).join('\n') + '\n';
+    const rLs = mk({ mode: 'lossless' }).process(lsOut);
+    assert.ok(rLs.rules.includes('ls-long'));
+    assert.ok(rLs.text.includes('[ls: owner=deploy_user group=deploy_group]'));
+
+    // 4. Websearch / webfetch cleanup
+    const webOut = [
+      '---',
+      'image: https://example.com/og.png',
+      'title: Release Notes',
+      '---',
+      '<br />',
+      'Title: docs/ref.md',
+      'Published: N/A',
+      'Author: N/A',
+      '| Col A | Col B |',
+      '|----------------|:---------------:|',
+      '| 1 | 2 |'
+    ].join('\n') + '\n';
+    const rWeb = mk().process(webOut);
+    assert.ok(rWeb.rules.includes('web-clean'));
+    assert.ok(!rWeb.text.includes('Published: N/A'));
+    assert.ok(!rWeb.text.includes('og.png'));
+    assert.ok(rWeb.text.includes('title: Release Notes'));
+    assert.ok(rWeb.text.includes('|---|:-:|'));
+
+    // 5. Python dict repr with medium repeated string keys ('org.gradle.category')
+    const pyRepr = Array.from({ length: 10 }, (_, i) => `{'org.gradle.category': 'library', 'org.gradle.libraryelements': 'jar', 'idx': ${i}}`).join('\n') + '\n';
+    const rPy = mk({ mode: 'lossless' }).process(pyRepr);
+    assert.ok(rPy.rules.includes('val-dict'));
+
+    // 6. Compound multi-section output with BOTH a unified diff section AND a path-list + JSON section!
+    const compound = [
+      '=== 1. GIT DIFF ===',
+      'diff --git a/src/x.ts b/src/x.ts',
+      '--- a/src/x.ts',
+      '+++ b/src/x.ts',
+      '@@ -1,3 +1,3 @@',
+      ' const keep = "four    spaces";',
+      '-const oldV = 1;',
+      '+const newV = 2;',
+      '=== 2. FIND FILES ===',
+      ...Array.from({ length: 8 }, (_, i) => `./src/components/ui/Widget${i}.tsx`),
+      '=== 3. JSON ARRAY ===',
+      JSON.stringify(Array.from({ length: 8 }, (_, id) => ({ id, name: `u_${id}`, role: 'admin' })), null, 2)
+    ].join('\n') + '\n';
+    const rComp = mk().process(compound);
+    assert.ok(rComp.text.includes(' const keep = "four    spaces";'), 'diff hunk spaces must stay intact');
+    assert.ok(rComp.rules.includes('path-tree'), 'path-tree must still fire in non-diff section');
+    assert.ok(rComp.rules.includes('json-table'), 'json-table must fire in JSON section');
+    // Idempotency on compound output
+    assert.equal(mk().process(rComp.text).text, rComp.text);
+  });
+});

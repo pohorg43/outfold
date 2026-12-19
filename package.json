@@ -1,0 +1,51 @@
+{
+  "name": "outfold",
+  "version": "1.0.1",
+  "description": "Deterministic, zero-build tool-output compressor for AI coding agents (Antigravity, OpenCode, Pi, Claude Code, and universal CLI).",
+  "type": "module",
+  "main": "./src/core/engine.mjs",
+  "exports": {
+    ".": "./src/core/engine.mjs",
+    "./policy": "./src/policy/tool-policy.mjs",
+    "./config": "./src/config/loader.mjs",
+    "./storage": "./src/storage/index.mjs",
+    "./tokenizer": "./src/metrics/tokenizer.mjs"
+  },
+  "bin": {
+    "outfold": "./bin/outfold.mjs"
+  },
+  "scripts": {
+    "setup": "node ./bin/outfold.mjs init",
+    "stats": "node ./bin/outfold.mjs stats",
+    "doctor": "node ./bin/outfold.mjs doctor",
+    "docs:sync": "node ./scripts/sync-readme.mjs",
+    "docs:check": "node ./scripts/sync-readme.mjs --check",
+    "pack": "node ./scripts/pack.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "author": "pohorg43",
+  "homepage": "https://github.com/pohorg43/outfold#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pohorg43/outfold.git"
+  },
+  "bugs": {
+    "url": "https://github.com/pohorg43/outfold/issues"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "outfold",
+    "ai-agents",
+    "coding-agent",
+    "token-compression",
+    "context-optimization",
+    "mcp",
+    "antigravity",
+    "opencode",
+    "claude-code",
+    "pi"
+  ],
+  "license": "MIT"
+}

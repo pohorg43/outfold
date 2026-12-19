@@ -1,0 +1,113 @@
+/**
+ * Canonical schemaVersion 1 configuration specification for `outfold`.
+ * Single source of truth for defaults, validation, normalization, and host budget presets.
+ */
+
+export const SCHEMA_VERSION = 1;
+export const MODES = Object.freeze(['smart', 'lossless', 'off']);
+export const MCP_POLICIES = Object.freeze(['safe', 'opt-in', 'off']);
+
+export const DEFAULT_CONFIG = Object.freeze({
+  schemaVersion: SCHEMA_VERSION,
+  mode: 'smart',
+  mcpPolicy: 'safe',
+  categories: { disabled: [] },
+  rules: { disabled: [], enabled: [] },
+  tools: { allow: [], deny: [] },
+  budgets: { maxChars: 24000, maxLines: 400 },
+  rawCache: {
+    enabled: true,
+    maxFiles: 30,
+    maxMb: 50,
+    singleMaxMb: 25,
+    ttlHours: 24,
+    dir: ''
+  },
+  integrations: {
+    rtk: { enabled: true, rewrite: true }
+  },
+  hosts: {
+    agy: { budgets: { maxChars: 9200, maxLines: 220 }, windowsShell: 'auto' },
+    opencode: { budgets: { maxChars: 24000, maxLines: 400 } },
+    pi: { budgets: { maxChars: 24000, maxLines: 400 } },
+    claude: { budgets: { maxChars: 16000, maxLines: 300 } }
+  }
+});
+
+const clampInt = (v, fallback, min, max) => {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+};
+
+const uniqStrings = (arr) =>
+  Array.isArray(arr)
+    ? [...new Set(arr.map((s) => String(s || '').trim()).filter(Boolean))]
+    : [];
+
+function isPlainObject(v) {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+export function deepMerge(base, patch) {
+  if (!isPlainObject(patch)) return base;
+  const out = isPlainObject(base) ? { ...base } : {};
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined) continue;
+    out[k] = isPlainObject(v) && isPlainObject(out[k]) ? deepMerge(out[k], v) : v;
+  }
+  return out;
+}
+
+export function normalizeConfig(raw = {}, hostId = '') {
+  const merged = deepMerge(structuredClone(DEFAULT_CONFIG), isPlainObject(raw) ? raw : {});
+  const hostOverride = hostId && isPlainObject(merged.hosts?.[hostId]) ? merged.hosts[hostId] : null;
+  const effBudgets = hostOverride?.budgets ? deepMerge(merged.budgets, hostOverride.budgets) : merged.budgets;
+
+  const mode = MODES.includes(hostOverride?.mode)
+    ? hostOverride.mode
+    : MODES.includes(merged.mode)
+      ? merged.mode
+      : DEFAULT_CONFIG.mode;
+
+  const mcpPolicy = MCP_POLICIES.includes(merged.mcpPolicy) ? merged.mcpPolicy : DEFAULT_CONFIG.mcpPolicy;
+
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    mode,
+    mcpPolicy,
+    categories: {
+      disabled: uniqStrings(merged.categories?.disabled)
+    },
+    rules: {
+      disabled: uniqStrings(merged.rules?.disabled),
+      enabled: uniqStrings(merged.rules?.enabled)
+    },
+    tools: {
+      allow: uniqStrings(merged.tools?.allow),
+      deny: uniqStrings(merged.tools?.deny)
+    },
+    budgets: {
+      maxChars: clampInt(effBudgets?.maxChars, DEFAULT_CONFIG.budgets.maxChars, 1000, 500000),
+      maxLines: clampInt(effBudgets?.maxLines, DEFAULT_CONFIG.budgets.maxLines, 20, 20000)
+    },
+    rawCache: {
+      enabled: merged.rawCache?.enabled !== false,
+      maxFiles: clampInt(merged.rawCache?.maxFiles, DEFAULT_CONFIG.rawCache.maxFiles, 1, 500),
+      maxMb: clampInt(merged.rawCache?.maxMb, DEFAULT_CONFIG.rawCache.maxMb, 1, 2048),
+      singleMaxMb: clampInt(merged.rawCache?.singleMaxMb, DEFAULT_CONFIG.rawCache.singleMaxMb, 1, 512),
+      ttlHours: clampInt(merged.rawCache?.ttlHours, DEFAULT_CONFIG.rawCache.ttlHours, 0, 720),
+      dir: typeof merged.rawCache?.dir === 'string' ? merged.rawCache.dir.trim() : ''
+    },
+    integrations: {
+      rtk: {
+        enabled: merged.integrations?.rtk?.enabled !== false,
+        rewrite: merged.integrations?.rtk?.rewrite !== false
+      }
+    },
+    hosts: isPlainObject(merged.hosts) ? merged.hosts : structuredClone(DEFAULT_CONFIG.hosts),
+    windowsShell: ['auto', 'powershell', 'cmd'].includes(hostOverride?.windowsShell)
+      ? hostOverride.windowsShell
+      : 'auto'
+  };
+}

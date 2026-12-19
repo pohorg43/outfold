@@ -1,0 +1,185 @@
+/**
+ * Shared command execution & wrapping runner for CLI hooks (`agy`, `claude`, `outfold run`, `outfold filter`).
+ * Preserves exact process exit codes, passes binary buffers untouched, and records stats in a
+ * non-blocking detached worker (0 ms tokenizer latency on the command hot path).
+ */
+
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { HOME, IS_WIN, resolveRuntimePaths } from '../config/paths.mjs';
+import { loadConfig } from '../config/loader.mjs';
+import { createEngine, isBinaryBuffer } from './engine.mjs';
+import { classifyShellCommand } from '../policy/shell-policy.mjs';
+import { findRtkBin, tryRtkRewrite } from '../integrations/rtk.mjs';
+import { formatRecallLabel, recordStatDetached, saveRawOutput } from '../storage/index.mjs';
+
+const BIN_SCRIPT = fileURLToPath(new URL('../../bin/outfold.mjs', import.meta.url));
+
+function detectWindowsShell(cmd, pref = 'auto') {
+  if (pref === 'cmd') return { bin: process.env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', cmd] };
+  if (pref === 'powershell') return { bin: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-Command', cmd] };
+  const isCmdOnly =
+    /%\w+%/.test(cmd) ||
+    /^\s*(?:dir\s+\/[a-z]|set\s+[A-Za-z_][A-Za-z0-9_]*=.*\s*&&|if\s+errorlevel\b|type\s+\S|findstr\b)/i.test(cmd);
+  return isCmdOnly
+    ? { bin: process.env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', cmd] }
+    : { bin: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-Command', cmd] };
+}
+
+export function buildWrappedCommand(cmd, { host = 'cli', env = process.env, config = null } = {}) {
+  const cfg = config || loadConfig({ host, env });
+  if (cfg.mode === 'off') return { rewritten: null, mode: 'off', method: 'off' };
+
+  const cls = classifyShellCommand(cmd);
+  if (!cls.wrap) return { rewritten: null, mode: 'passthrough', method: cls.reason };
+
+  // Optional RTK rewrite + outfold cascade
+  let effectiveCmd = cmd;
+  let usedRtk = false;
+  if (cfg.integrations?.rtk?.enabled && cfg.integrations?.rtk?.rewrite) {
+    const rtkBin = findRtkBin(env);
+    const rtkRewritten = tryRtkRewrite(cmd, rtkBin);
+    if (rtkRewritten) {
+      effectiveCmd = rtkRewritten;
+      usedRtk = true;
+    }
+  }
+
+  // Write temp job file so quoting, heredocs, multiline scripts & Windows PowerShell stay 100% intact
+  const { jobsDir } = resolveRuntimePaths(env);
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const jobFile = path.join(jobsDir, `j-${process.pid}-${crypto.randomBytes(4).toString('hex')}.json`);
+  fs.writeFileSync(
+    jobFile,
+    JSON.stringify({ cmd: effectiveCmd, originalCmd: cmd, host, windowsShell: cfg.windowsShell || 'auto' }),
+    { mode: 0o600 }
+  );
+
+  const nodeBin = process.execPath;
+  const quoted = (s) => (IS_WIN ? `"${s.replace(/"/g, '\\"')}"` : `'${s.replace(/'/g, `'\\''`)}'`);
+  const rewritten = `${quoted(nodeBin)} ${quoted(BIN_SCRIPT)} _exec-job ${quoted(jobFile)}`;
+
+  return {
+    rewritten,
+    mode: usedRtk ? 'rtk+outfold' : 'outfold',
+    method: usedRtk ? 'rtk+outfold' : `outfold:${cfg.mode}`,
+    rtkCmd: usedRtk ? effectiveCmd : ''
+  };
+}
+
+export function execFilteredCommand(cmd, { host = 'cli', originalCmd = '', windowsShell = 'auto', env = process.env } = {}) {
+  return new Promise((resolve) => {
+    const cfg = loadConfig({ host, env });
+    const spec = IS_WIN
+      ? detectWindowsShell(cmd, windowsShell || cfg.windowsShell)
+      : { bin: '/bin/sh', args: ['-c', cmd] };
+
+    const child = spawn(spec.bin, spec.args, {
+      stdio: ['inherit', 'pipe', 'pipe'],
+      windowsHide: true,
+      env
+    });
+
+    const chunks = [];
+    child.stdout.on('data', (c) => chunks.push(c));
+    child.stderr.on('data', (c) => chunks.push(c));
+
+    child.on('error', (err) => {
+      process.stderr.write(`outfold runner error: ${err.message}\n`);
+      resolve(1);
+    });
+
+    child.on('close', (code) => {
+      const rawBuf = Buffer.concat(chunks);
+      if (cfg.mode === 'off' || isBinaryBuffer(rawBuf)) {
+        process.stdout.write(rawBuf);
+        resolve(code ?? 0);
+        return;
+      }
+
+      const rawText = rawBuf.toString('utf8');
+      const engine = createEngine(cfg, {
+        homeDir: HOME,
+        saveRaw: (text, rc) => saveRawOutput(text, rc, env),
+        formatRecallLabel
+      });
+      const res = engine.process(rawText, { cmd: originalCmd || cmd });
+      process.stdout.write(res.text);
+
+      recordStatDetached(
+        {
+          host,
+          mode: cfg.mode,
+          tool: 'shell',
+          rawChars: res.rawChars,
+          outChars: res.outChars,
+          savedChars: res.savedChars,
+          rules: res.rules,
+          cmd: originalCmd || cmd,
+          rawText,
+          cleanedText: res.text
+        },
+        env
+      );
+      resolve(code ?? 0);
+    });
+  });
+}
+
+export async function execJobFile(jobFile, env = process.env) {
+  if (!jobFile || !fs.existsSync(jobFile)) {
+    process.stderr.write('outfold: missing job file\n');
+    return 1;
+  }
+  let job;
+  try {
+    job = JSON.parse(fs.readFileSync(jobFile, 'utf8'));
+  } finally {
+    try { fs.unlinkSync(jobFile); } catch {}
+  }
+  return execFilteredCommand(String(job.cmd || ''), {
+    host: job.host || 'cli',
+    originalCmd: job.originalCmd || job.cmd || '',
+    windowsShell: job.windowsShell || 'auto',
+    env
+  });
+}
+
+export async function filterStdin({ host = 'cli', mode = '', cmd = '', env = process.env } = {}) {
+  const cfg = loadConfig({ host, env });
+  if (mode) cfg.mode = mode;
+  const chunks = [];
+  for await (const c of process.stdin) chunks.push(c);
+  const rawBuf = Buffer.concat(chunks);
+  if (cfg.mode === 'off' || isBinaryBuffer(rawBuf)) {
+    process.stdout.write(rawBuf);
+    return 0;
+  }
+  const rawText = rawBuf.toString('utf8');
+  const engine = createEngine(cfg, {
+    homeDir: HOME,
+    saveRaw: (text, rc) => saveRawOutput(text, rc, env),
+    formatRecallLabel
+  });
+  const res = engine.process(rawText, { cmd });
+  process.stdout.write(res.text);
+  recordStatDetached(
+    {
+      host,
+      mode: cfg.mode,
+      tool: 'stdin',
+      rawChars: res.rawChars,
+      outChars: res.outChars,
+      savedChars: res.savedChars,
+      rules: res.rules,
+      cmd,
+      rawText,
+      cleanedText: res.text
+    },
+    env
+  );
+  return 0;
+}

@@ -1,0 +1,129 @@
+/**
+ * Canonical declarative registry of compression categories and rule IDs.
+ * Single source of truth for engine gating, CLI/TUI display, and stats reporting.
+ */
+
+export const CATEGORIES = Object.freeze([
+  {
+    id: 'terminal',
+    tier: 'lossless',
+    rules: ['ansi', 'cr-progress', 'trailing-ws', 'dividers', 'col-padding', 'dot-leaders', 'ls-long', 'blank-lines', 'hidden-unicode'],
+    title: { ru: 'Гигиена терминала', en: 'Terminal Hygiene' },
+    desc: {
+      ru: 'ANSI/OSC, \\r-прогресс, хвостовые пробелы, разделители, отступы колонок, ls -l шапки, точечные отбивки и пустые строки',
+      en: 'ANSI/OSC, \\r progress, trailing spaces, dividers, column padding, ls -l owner hoisting, dot leaders, and blank lines'
+    }
+  },
+  {
+    id: 'paths_dicts',
+    tier: 'lossless',
+    rules: ['home-prefix', 'path-prefix', 'path-tree', 'url-prefix', 'sym-dict', 'val-dict', 'csv-dict', 'prefix-group', 'grep-group', 'diff-hdr', 'group-same-value'],
+    title: { ru: 'Пути и обратимые словари', en: 'Paths & Dictionaries' },
+    desc: {
+      ru: '$HOME -> ~, пути $P..$P4, path-tree, URL $U..$U3, символы $S1..$S8, литералы $V1..$V4, CSV/TSV $C1..$C8, prefix-group, grep/diff заголовки',
+      en: '$HOME -> ~, $P..$P4 paths, path-tree, $U..$U3 URLs, $S1..$S8 symbols, $V1..$V4 literals, CSV/TSV $C1..$C8, prefix-group, grep/diff headers'
+    }
+  },
+  {
+    id: 'structured_data',
+    tier: 'mixed',
+    rules: ['json-compact', 'embedded-json', 'json-table', 'ndjson-table', 'xml-table', 'ascii-table', 'struct-table', 'web-clean'],
+    title: { ru: 'Структурированные данные и веб', en: 'Structured Data, Tables & Web' },
+    desc: {
+      ru: 'Компактный JSON, Struct(k=v), Markdown/web очистка (lossless) + JSON/NDJSON/XML/ASCII таблицы в TSV (smart)',
+      en: 'JSON compaction, Struct(k=v) & web/Markdown cleanup (lossless) + JSON/NDJSON/XML/ASCII tables to TSV (smart)'
+    }
+  },
+  {
+    id: 'builds_tests',
+    tier: 'smart',
+    rules: ['gradle-tasks', 'dotnet-msbuild', 'docker-buildkit', 'test-runners', 'compiler-diag', 'build-progress', 'block-progress', 'pytest-passed', 'pip-satisfied', 'apt-progress', 'py-warn-dedup'],
+    title: { ru: 'Сборки, пакеты и тесты', en: 'Builds, Packages & Tests' },
+    desc: {
+      ru: 'Gradle, .NET/MSBuild, Docker BuildKit, pytest/cargo/go/jest, rustc/clippy/gcc, winget, pip, apt, Maven',
+      en: 'Gradle, .NET/MSBuild, Docker BuildKit, pytest/cargo/go/jest, rustc/clippy/gcc, winget, pip, apt, Maven'
+    }
+  },
+  {
+    id: 'logs_errors',
+    tier: 'mixed',
+    rules: ['logcat-hdr', 'iso-log-hdr', 'syslog-hdr', 'access-log-hdr', 'git-log', 'repeat-lines', 'repeat-long-line', 'log-dedup', 'fs-err-fold', 'usage-wall', 'pipe-warn'],
+    title: { ru: 'Логи, дубли и лавины ошибок', en: 'Logs, Duplicates & Errors' },
+    desc: {
+      ru: 'Шапки logcat/ISO/syslog/access-log, git-log, повторы строк (lossless) + дедупликация логов, Permission denied и usage-стены (smart)',
+      en: 'logcat/ISO/syslog/access-log headers, git-log & line repeats (lossless) + log dedup, fs error floods & usage walls (smart)'
+    }
+  },
+  {
+    id: 'stacks_processes',
+    tier: 'smart',
+    rules: ['tb-vendor', 'ps-self-wrapper', 'jvm-flags'],
+    title: { ru: 'Стектрейсы и процессы', en: 'Stack Traces & Processes' },
+    desc: {
+      ru: 'Свёртка фреймворковых кадров Python/Node/JVM, очистка ps-обёрток и серий --add-opens',
+      en: 'Python/Node/JVM vendor frame folding, ps wrapper cleanup, and --add-opens bursts'
+    }
+  },
+  {
+    id: 'binary_re',
+    tier: 'mixed',
+    rules: ['zero-hex', 'ff-hex', 'elf-zeros', 'disasm-self-sym', 'disasm-nop-sled', 'disasm-opcodes', 'javap-boiler'],
+    title: { ru: 'Бинарники и реверс', en: 'Binaries & Reverse Engineering' },
+    desc: {
+      ru: 'Нули/FF hexdump, ELF64, <.+0x..>, nop-следы (lossless) + сырые опкоды дизасма и javap -v (smart)',
+      en: 'All-00/FF hexdump, ELF64 zeros, <.+0x..>, nop sleds (lossless) + raw disasm opcodes & javap -v (smart)'
+    }
+  },
+  {
+    id: 'budgets',
+    tier: 'smart',
+    rules: ['head-tail-fold', 'char-budget', 'long-line', 'long-blob', 'array-rle'],
+    title: { ru: 'Бюджет контекста и блобы', en: 'Context Budgets & Blobs' },
+    desc: {
+      ru: 'Адаптивная свёртка середины, обрезка >4KB строк/блобов и RLE однородных массивов',
+      en: 'Adaptive middle-folding, >4KB single-line/blob trimming, and homogeneous array RLE'
+    }
+  }
+]);
+
+export const OPT_IN_RULES = Object.freeze([
+  {
+    id: 'hidden-unicode',
+    category: 'terminal',
+    tier: 'lossless',
+    title: { ru: 'Скрытые Unicode-символы', en: 'Hidden Unicode characters' },
+    desc: {
+      ru: 'Удаляет BOM и подсвечивает невидимые zero-width/bidi-символы (защита от prompt injection)',
+      en: 'Strips BOM and surfaces zero-width/bidi control characters (prompt-injection defense)'
+    }
+  }
+]);
+
+export const CATEGORY_IDS = Object.freeze(CATEGORIES.map((c) => c.id));
+export const ALL_RULES = Object.freeze(CATEGORIES.flatMap((c) => c.rules));
+export const DEFAULT_RULE_COUNT = ALL_RULES.length - OPT_IN_RULES.length;
+
+const OPT_IN_SET = new Set(OPT_IN_RULES.map((r) => r.id));
+const CAT_SET = new Set(CATEGORY_IDS);
+const RULE_SET = new Set(ALL_RULES);
+
+export const RULE_TO_CATEGORY = Object.freeze(
+  Object.fromEntries(CATEGORIES.flatMap((c) => c.rules.map((r) => [r, c.id])))
+);
+
+export function createRuleGate({ disabledCategories = [], disabledRules = [], enabledRules = [] } = {}) {
+  const disCats = new Set(disabledCategories.filter((c) => CAT_SET.has(c)));
+  const disRules = new Set(disabledRules.filter((r) => RULE_SET.has(r)));
+  const enRules = new Set(enabledRules.filter((r) => OPT_IN_SET.has(r)));
+  return (ruleId) => {
+    if (OPT_IN_SET.has(ruleId) && !enRules.has(ruleId)) return false;
+    if (disRules.has(ruleId)) return false;
+    const cat = RULE_TO_CATEGORY[ruleId];
+    return !cat || !disCats.has(cat);
+  };
+}
+
+export function countActiveRules({ disabledCategories = [], disabledRules = [], enabledRules = [] } = {}) {
+  const allow = createRuleGate({ disabledCategories, disabledRules, enabledRules });
+  return ALL_RULES.filter(allow).length;
+}
