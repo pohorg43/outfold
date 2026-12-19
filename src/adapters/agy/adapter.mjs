@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { IS_WIN, resolveHome } from '../../config/paths.mjs';
+import { resolveHome } from '../../config/paths.mjs';
 import { findExecutable, readJsonSafe, tryExecQuiet, writeJsonPretty } from '../runtime.mjs';
 
 function buildAgyHookDelegate(runtimeDir) {
@@ -187,9 +187,6 @@ export const agyAdapter = {
           }
         }
       }
-    }
-    if (IS_WIN && !state.bin) {
-      issues.push('`agy` CLI not on PATH (hooks still work in Desktop/IDE)');
     }
     return { ok: issues.length === 0, issues };
   }

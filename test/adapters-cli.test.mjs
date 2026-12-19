@@ -128,7 +128,7 @@ test('Thin adapters (agy, opencode, pi, claude) lifecycle and scriptable CLI com
     await t.test('CLI `outfold run`, `outfold filter`, `outfold stats --json`, and `uninstall` work cleanly', () => {
       const emitPath = path.join(tmp, 'emit.mjs');
       fs.writeFileSync(emitPath, "process.stdout.write('dup_run_line_xyz\\n'.repeat(5)); process.exit(7);\n");
-      const runRes = spawnSync(process.execPath, [BIN, 'run', '--', `"${process.execPath}" "${emitPath}"`], {
+      const runRes = spawnSync(process.execPath, [BIN, 'run', '--', `node "${emitPath}"`], {
         encoding: 'utf8',
         env: { ...env, OUTFOLD_SYNC_TOKENIZER: '1' }
       });
