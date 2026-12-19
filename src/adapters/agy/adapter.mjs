@@ -50,12 +50,15 @@ try {
       const label = inner ? \`\${tc.name}:\${inner}\` : String(tc.name || 'mcp');
       const res = engine.process(input.result, { cmd: label });
       if (res.changed) {
-        recordStatDetached({
-          host: 'agy', mode: cfg.mode, tool: label,
-          rawChars: res.rawChars, outChars: res.outChars, savedChars: res.savedChars,
-          rules: res.rules, cmd: label, rawText: input.result, cleanedText: res.text
-        });
-        out = { overwriteResult: res.text };
+        const wsOnly = res.rules.length > 0 && res.rules.every((r) => r === 'trailing-ws' || r === 'col-padding');
+        if (!(wsOnly && res.savedChars < 16)) {
+          recordStatDetached({
+            host: 'agy', mode: cfg.mode, tool: label,
+            rawChars: res.rawChars, outChars: res.outChars, savedChars: res.savedChars,
+            rules: res.rules, cmd: label, rawText: input.result, cleanedText: res.text
+          });
+          out = { overwriteResult: res.text };
+        }
       }
     }
   }

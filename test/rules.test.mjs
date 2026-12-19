@@ -289,4 +289,127 @@ test('Rule modules, category gating, and ReDoS performance guard', async (t) => 
     // Idempotency on compound output
     assert.equal(mk().process(rComp.text).text, rComp.text);
   });
+
+  await t.test('new vectors: col-padding line-num indent, gradle9 boilerplate+btapi, clang/kotlinc dedup, dominant ls-long, readelf NEEDED', () => {
+    // 1. col-padding preserves code indent after line-number prefix while still collapsing column padding
+    const grepCode = '  123:     const a = 1;     // comment\n';
+    const rCol = mk({ mode: 'lossless' }).process(grepCode);
+    assert.ok(rCol.text.startsWith('  123:     const a = 1;  // comment'), `got: ${JSON.stringify(rCol.text)}`);
+
+    // 2. Gradle 9 daemon/problems boilerplate + BuildToolsApiCompilationWork duplicate error tree
+    const gradle9 = [
+      'Starting a Gradle Daemon, 1 incompatible Daemon could not be reused',
+      "Warning: Unable to set daemon's environment variables to match the client because:",
+      '  There is no native integration with this operating environment.',
+      '  If the daemon was started with a significantly different environment from the client, and your build',
+      '  relies on environment variables, you may experience unexpected behavior.',
+      'e: file:///src/Main.kt:12:5 Class A does not implement foo',
+      '[Incubating] Problems report is available at: file:///build/reports/problems.html',
+      'FAILURE: Build failed with an exception.',
+      '* What went wrong:',
+      "Execution failed for task ':app:compileDebugUnitTestKotlin'.",
+      '> A failure occurred while executing org.jetbrains.kotlin.compilerRunner.btapi.BuildToolsApiCompilationWork',
+      '   > Multiple Kotlin compilation errors:',
+      '     Class A does not implement foo',
+      '     Location: /src/Main.kt:12',
+      '* Try:',
+      '> Run with --stacktrace option to get the stack trace.',
+      '> Get more help at https://help.gradle.org.',
+      'BUILD FAILED in 12s'
+    ].join('\n') + '\n';
+    const rG9 = mk({ mode: 'smart' }).process(gradle9);
+    assert.ok(rG9.rules.includes('gradle-tasks'));
+    assert.ok(!rG9.text.includes('Starting a Gradle Daemon'));
+    assert.ok(!rG9.text.includes('Unable to set daemon'));
+    assert.ok(!rG9.text.includes('[Incubating] Problems report'));
+    assert.ok(!rG9.text.includes('help.gradle.org'));
+    assert.ok(rG9.text.includes('e: file:///src/Main.kt:12:5 Class A does not implement foo'));
+    assert.ok(rG9.text.includes('BuildToolsApiCompilationWork: Kotlin compilation failed'));
+    assert.equal(mk({ mode: 'smart' }).process(rG9.text, { allowRefold: true }).text, rG9.text);
+
+    // 3. clang exact multi-ABI repeat + >=3 multi-location warning
+    const clangOut = [
+      "src/scan.c:3103:12: warning: unused function 'helper' [-Wunused-function]",
+      ' 3103 | static int helper(void) { return 0; }',
+      '      |            ^~~~~~',
+      '1 warning generated.',
+      "src/scan.c:3103:12: warning: unused function 'helper' [-Wunused-function]",
+      ' 3103 | static int helper(void) { return 0; }',
+      '      |            ^~~~~~',
+      '1 warning generated.',
+      'src/a.c:10:5: warning: unused variable x [-Wunused-variable]',
+      '   10 | int x = 0;',
+      'src/b.c:20:5: warning: unused variable x [-Wunused-variable]',
+      '   20 | int x = 0;',
+      'src/c.c:30:5: warning: unused variable x [-Wunused-variable]',
+      '   30 | int x = 0;'
+    ].join('\n') + '\n';
+    const rCl = mk({ mode: 'smart' }).process(clangOut);
+    assert.ok(rCl.rules.includes('compiler-diag'));
+    assert.ok(rCl.text.includes('[+1 identical repeat(s) omitted]'));
+    assert.ok(rCl.text.includes('[+2 identical warnings at: src/b.c:20:5, src/c.c:30:5]'));
+    assert.equal(mk({ mode: 'smart' }).process(rCl.text, { allowRefold: true }).text, rCl.text);
+
+    // 4. kotlinc repeated w: warnings (preserving e: errors)
+    const ktOut = [
+      'w: file:///src/A.kt:10:5 Unused return value of runCatching',
+      'w: file:///src/A.kt:20:5 Unused return value of runCatching',
+      'w: file:///src/B.kt:30:5 Unused return value of runCatching',
+      'w: file:///src/B.kt:40:5 Unused return value of runCatching',
+      'e: file:///src/C.kt:50:1 Unresolved reference: boom'
+    ].join('\n') + '\n';
+    const rKt = mk({ mode: 'smart' }).process(ktOut);
+    assert.ok(rKt.rules.includes('compiler-diag'));
+    assert.ok(rKt.text.includes('[+3 more identical warnings: A.kt:20:5; B.kt:30:5,40:5]'));
+    assert.ok(rKt.text.includes('Unresolved reference: boom'));
+    assert.equal(mk({ mode: 'smart' }).process(rKt.text, { allowRefold: true }).text, rKt.text);
+
+    // 5. ls-long dominant owner hoisting (lossless) + smart compaction (>=20 entries)
+    const mixedLs = [
+      ...Array.from({ length: 19 }, (_, i) => `-rw-r--r--. 1 u0_a305 u0_a305 ${2048 + i} Dec 19 12:00 file_${i}.txt`),
+      'drwxr-xr-x. 2 root root 4096 Dec 19 12:01 root_dir'
+    ].join('\n') + '\n';
+    const rLsLoss = mk({ mode: 'lossless' }).process(mixedLs);
+    assert.ok(rLsLoss.rules.includes('ls-long'));
+    assert.equal((rLsLoss.text.match(/\[ls: owner=u0_a305 group=u0_a305\]/g) || []).length, 1);
+    assert.ok(rLsLoss.text.includes('root root 4096'));
+    const rLsSmart = mk({ mode: 'smart' }).process(mixedLs);
+    assert.ok(rLsSmart.rules.includes('ls-long'));
+    assert.ok(rLsSmart.text.includes('-644 2.0K'));
+    assert.ok(rLsSmart.text.includes('d755 root root 4.0K'));
+    assert.equal(mk({ mode: 'smart' }).process(rLsSmart.text, { allowRefold: true }).text, rLsSmart.text);
+
+    // 6. readelf -d NEEDED library grouping
+    const readelfOut = [
+      'Dynamic section at offset 0x100 contains 5 entries:',
+      '  0x0000000000000001 (NEEDED)  Shared library: [libz.so.1]',
+      '  0x0000000000000001 (NEEDED)  Shared library: [libdl.so]',
+      '  0x0000000000000001 (NEEDED)  Shared library: [libc.so]',
+      '  0x0000000000000000 (NULL)    0x0'
+    ].join('\n') + '\n';
+    const rElf = mk({ mode: 'lossless' }).process(readelfOut);
+    assert.ok(rElf.rules.includes('elf-zeros'));
+    assert.ok(rElf.text.includes('Shared libraries (3): libz.so.1, libdl.so, libc.so'));
+    assert.equal(mk({ mode: 'lossless' }).process(rElf.text, { allowRefold: true }).text, rElf.text);
+
+    // 7. Dual-variant Gradle build where repeat-long-line prefixes `[#R1] w:` before compiler-diag runs
+    const longWarnMsg = "Unused return value of 'runCatching'. If this is intentional, use 'val _ = ' to ignore the value explicitly.";
+    const dualGradle = [
+      '> Task :core:compileReleaseKotlin',
+      `w: file:///workspace/src/main/kotlin/com/app/Alpha.kt:10:13 ${longWarnMsg}`,
+      `w: file:///workspace/src/main/kotlin/com/app/Beta.kt:20:13 ${longWarnMsg}`,
+      `w: file:///workspace/src/main/kotlin/com/app/Gamma.kt:30:13 ${longWarnMsg}`,
+      '> Task :core:compileDebugKotlin',
+      `w: file:///workspace/src/main/kotlin/com/app/Alpha.kt:10:13 ${longWarnMsg}`,
+      `w: file:///workspace/src/main/kotlin/com/app/Beta.kt:20:13 ${longWarnMsg}`,
+      `w: file:///workspace/src/main/kotlin/com/app/Gamma.kt:30:13 ${longWarnMsg}`,
+      'e: file:///workspace/src/main/kotlin/com/app/Fail.kt:99:1 Unresolved reference: boom'
+    ].join('\n') + '\n';
+    const rDual = mk({ mode: 'smart' }).process(dualGradle);
+    assert.ok(rDual.rules.includes('compiler-diag'));
+    assert.ok(!rDual.text.includes('[#R'), `dangling #R ref in:\n${rDual.text}`);
+    assert.ok(!rDual.text.includes('[= same as'), `dangling same-as ref in:\n${rDual.text}`);
+    assert.ok(rDual.text.includes('Unresolved reference: boom'));
+    assert.equal(mk({ mode: 'smart' }).process(rDual.text, { allowRefold: true }).text, rDual.text);
+  });
 });

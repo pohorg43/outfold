@@ -131,9 +131,54 @@ export function foldGradleTasks(lines, rules) {
   const isEmptyDepConfigAt = (idx) =>
     idx + 1 < lines.length && CFG_HDR_RE.test(lines[idx]) && lines[idx + 1].trim() === 'No dependencies';
 
+  const hasKotlinErrorsAbove = lines.some((l) => /^e:\s+/.test(l));
+
   let folded = false;
   const out = [];
   for (let i = 0; i < lines.length; ) {
+    // Strip Gradle Daemon startup chatter & `[Incubating] Problems report` line
+    if (/^Starting a Gradle Daemon\b/.test(lines[i]) || /^\[Incubating\] Problems report is available at:/.test(lines[i])) {
+      rules.add('gradle-tasks');
+      folded = true;
+      i++;
+      continue;
+    }
+
+    // Strip Gradle Daemon environment warning block
+    if (/^Warning:\s+Unable to set daemon's environment variables to match the client because:/.test(lines[i])) {
+      let j = i + 1;
+      while (j < lines.length && /^\s+(?:There is no native integration|If the daemon was started|relies on environment variables)/.test(lines[j])) {
+        j++;
+      }
+      rules.add('gradle-tasks');
+      folded = true;
+      i = j;
+      continue;
+    }
+
+    // Deduplicate Gradle 9 / Kotlin BuildToolsApiCompilationWork repeated error tree when `e:` lines are already above
+    if (
+      hasKotlinErrorsAbove &&
+      /^>\s*A failure occurred while executing org\.jetbrains\.kotlin\.compilerRunner\.btapi\.BuildToolsApiCompilationWork\b/.test(lines[i])
+    ) {
+      let j = i + 1;
+      while (j < lines.length) {
+        const cur = lines[j];
+        const t = cur.trim();
+        if (t === '' || t === '* Try:' || /^BUILD FAILED\b/.test(t)) break;
+        if (/^\s+>/.test(cur) || /^\s{3,}\S/.test(cur)) {
+          j++;
+          continue;
+        }
+        break;
+      }
+      rules.add('gradle-tasks');
+      folded = true;
+      out.push('> BuildToolsApiCompilationWork: Kotlin compilation failed (see e: errors above)');
+      i = j;
+      continue;
+    }
+
     if (isCollapsibleTaskAt(i)) {
       let j = i;
       while (j < lines.length && isCollapsibleTaskAt(j)) j++;
@@ -161,7 +206,8 @@ export function foldGradleTasks(lines, rules) {
         j < lines.length &&
         (lines[j].trim().startsWith('> Run with ') ||
           lines[j].trim() === '' ||
-          lines[j].trim().startsWith('* Get more help at https://help.gradle.org'))
+          lines[j].trim().startsWith('* Get more help at https://help.gradle.org') ||
+          lines[j].trim().startsWith('> Get more help at https://help.gradle.org'))
       ) {
         j++;
       }
@@ -818,48 +864,193 @@ export function foldCompilerDiagnostics(lines, rules) {
   }
 
   const hasRepeats = [...keyOccurrences.values()].some((locs) => locs.length >= 2);
+  let out;
   if (!hasRepeats) {
     let clippyUrlCount = 0;
     for (const l of pass1) if (CLIPPY_URL_RE.test(l)) clippyUrlCount++;
     if (clippyUrlCount >= 2) {
       rules.add('compiler-diag');
       folded = true;
-      return { lines: pass1.filter((l) => !CLIPPY_URL_RE.test(l)), folded: true };
-    }
-    return { lines: folded ? pass1 : lines, folded };
-  }
-
-  const emittedRustKeys = new Set();
-  const out = [];
-  for (const item of rustBlocks) {
-    if (!item.isBlock) {
-      out.push(item.line);
-      continue;
-    }
-    const locs = keyOccurrences.get(item.key) || [];
-    if (locs.length >= 3) {
-      if (!emittedRustKeys.has(item.key)) {
-        emittedRustKeys.add(item.key);
-        rules.add('compiler-diag');
-        folded = true;
-        const cleanedFirst = item.lines.filter((l) => !CLIPPY_URL_RE.test(l));
-        out.push(...cleanedFirst);
-        out.push(`  [+${locs.length - 1} identical diagnostics at: ${locs.slice(1).join(', ')}]`);
-        if (item.hadBlank) out.push('');
-      }
+      out = pass1.filter((l) => !CLIPPY_URL_RE.test(l));
     } else {
-      const cleaned = item.lines.filter((l) => {
-        if (CLIPPY_URL_RE.test(l)) {
+      out = pass1;
+    }
+  } else {
+    const emittedRustKeys = new Set();
+    out = [];
+    for (const item of rustBlocks) {
+      if (!item.isBlock) {
+        out.push(item.line);
+        continue;
+      }
+      const locs = keyOccurrences.get(item.key) || [];
+      if (locs.length >= 3) {
+        if (!emittedRustKeys.has(item.key)) {
+          emittedRustKeys.add(item.key);
           rules.add('compiler-diag');
           folded = true;
-          return false;
+          const cleanedFirst = item.lines.filter((l) => !CLIPPY_URL_RE.test(l));
+          out.push(...cleanedFirst);
+          out.push(`  [+${locs.length - 1} identical diagnostics at: ${locs.slice(1).join(', ')}]`);
+          if (item.hadBlank) out.push('');
         }
-        return true;
-      });
-      out.push(...cleaned);
-      if (item.hadBlank) out.push('');
+      } else {
+        const cleaned = item.lines.filter((l) => {
+          if (CLIPPY_URL_RE.test(l)) {
+            rules.add('compiler-diag');
+            folded = true;
+            return false;
+          }
+          return true;
+        });
+        out.push(...cleaned);
+        if (item.hadBlank) out.push('');
+      }
     }
   }
 
-  return { lines: folded ? out : lines, folded };
+  // Pass 3: gcc/clang repeated diagnostic blocks (exact multi-ABI repeats & >=3 same msg across locations)
+  const GCC_HDR_RE = /^([^:\s][^:\n]*:\d+(?::\d+)?):\s+(warning|error):\s+(.+)$/;
+  const GCC_SNIP_RE = /^\s*\d*\s*\|/;
+  const GCC_SUM_RE = /^\d+ warnings?(?: and \d+ errors?)? generated\.$/;
+  const gccBlocks = [];
+  for (let i = 0; i < out.length; ) {
+    const m = out[i].match(GCC_HDR_RE);
+    if (m && !/^https?:\/\//i.test(m[1])) {
+      let j = i + 1;
+      while (j < out.length && (GCC_SNIP_RE.test(out[j]) || GCC_SUM_RE.test(out[j]))) j++;
+      gccBlocks.push({
+        isBlock: true,
+        exactKey: `${m[1]}|${m[2]}|${m[3]}`,
+        msgKey: `${m[2]}|${m[3]}`,
+        loc: m[1],
+        kind: m[2],
+        lines: out.slice(i, j)
+      });
+      i = j;
+    } else {
+      gccBlocks.push({ isBlock: false, line: out[i++] });
+    }
+  }
+
+  const exactCounts = new Map();
+  const msgLocs = new Map();
+  for (const b of gccBlocks) {
+    if (!b.isBlock) continue;
+    exactCounts.set(b.exactKey, (exactCounts.get(b.exactKey) || 0) + 1);
+    if (!msgLocs.has(b.msgKey)) msgLocs.set(b.msgKey, []);
+    msgLocs.get(b.msgKey).push(b.loc);
+  }
+  const hasGccDup =
+    [...exactCounts.values()].some((c) => c >= 2) ||
+    [...msgLocs.values()].some((ls) => ls.length >= 3);
+
+  let afterGcc = out;
+  if (hasGccDup) {
+    const seenExact = new Set();
+    const seenMsg = new Set();
+    afterGcc = [];
+    for (const b of gccBlocks) {
+      if (!b.isBlock) {
+        afterGcc.push(b.line);
+        continue;
+      }
+      const exCnt = exactCounts.get(b.exactKey) || 1;
+      const locs = msgLocs.get(b.msgKey) || [];
+      if (locs.length >= 3) {
+        if (!seenMsg.has(b.msgKey)) {
+          seenMsg.add(b.msgKey);
+          rules.add('compiler-diag');
+          folded = true;
+          afterGcc.push(...b.lines);
+          const rest = locs.slice(1);
+          const shown = rest.slice(0, 12).join(', ');
+          const extra = rest.length > 12 ? `, ... (+${rest.length - 12} more)` : '';
+          afterGcc.push(`  [+${rest.length} identical ${b.kind}s at: ${shown}${extra}]`);
+        }
+      } else if (exCnt >= 2) {
+        if (!seenExact.has(b.exactKey)) {
+          seenExact.add(b.exactKey);
+          rules.add('compiler-diag');
+          folded = true;
+          afterGcc.push(...b.lines);
+          afterGcc.push(`  [+${exCnt - 1} identical repeat(s) omitted]`);
+        }
+      } else {
+        afterGcc.push(...b.lines);
+      }
+    }
+  }
+
+  // Pass 4: kotlinc repeated `w:` warnings (>=3 identical messages -> keep 1st + compact per-basename summary)
+  const KOTLIN_WARN_RE = /^(?:\[(#R\d+)\]\s+)?w:\s+((?:file:\/\/)?\S+?):(\d+(?::\d+)?)\s+(.+)$/;
+  const SAME_AS_REF_RE = /^\s*\[= same as (#R\d+)\s+\(\d+B\)\]\s*$/;
+  const kwGroups = new Map();
+  const kwMeta = afterGcc.map((l) => {
+    const m = l.match(KOTLIN_WARN_RE);
+    if (!m) return null;
+    const refTag = m[1] || null;
+    const filePath = m[2];
+    const lineCol = m[3];
+    const msg = m[4];
+    const base = filePath.split('/').pop() || filePath;
+    if (!kwGroups.has(msg)) kwGroups.set(msg, []);
+    kwGroups.get(msg).push({ base, lineCol, refTag });
+    return { msg, refTag };
+  });
+
+  const hasKwDup = [...kwGroups.values()].some((arr) => arr.length >= 3);
+  if (!hasKwDup) {
+    return { lines: folded ? afterGcc : lines, folded };
+  }
+
+  const foldedRefs = new Set();
+  for (const items of kwGroups.values()) {
+    if (items.length >= 3) {
+      for (const it of items) {
+        if (it.refTag) foldedRefs.add(it.refTag);
+      }
+    }
+  }
+
+  const emittedKw = new Set();
+  const finalOut = [];
+  for (let i = 0; i < afterGcc.length; i++) {
+    const meta = kwMeta[i];
+    if (!meta) {
+      const sm = afterGcc[i].match(SAME_AS_REF_RE);
+      if (sm && foldedRefs.has(sm[1])) {
+        rules.add('compiler-diag');
+        folded = true;
+        continue;
+      }
+      finalOut.push(afterGcc[i]);
+      continue;
+    }
+    const items = kwGroups.get(meta.msg);
+    if (items.length < 3) {
+      finalOut.push(afterGcc[i]);
+      continue;
+    }
+    if (!emittedKw.has(meta.msg)) {
+      emittedKw.add(meta.msg);
+      rules.add('compiler-diag');
+      folded = true;
+      finalOut.push(afterGcc[i].replace(/^\[#R\d+\]\s+/, ''));
+      const rest = items.slice(1);
+      const byBase = new Map();
+      for (const r of rest) {
+        if (!byBase.has(r.base)) byBase.set(r.base, []);
+        byBase.get(r.base).push(r.lineCol);
+      }
+      const parts = [];
+      for (const [base, lcList] of byBase.entries()) {
+        const shown = lcList.slice(0, 8).join(',');
+        const extra = lcList.length > 8 ? ` (+${lcList.length - 8} more)` : '';
+        parts.push(`${base}:${shown}${extra}`);
+      }
+      finalOut.push(`  [+${rest.length} more identical warnings: ${parts.join('; ')}]`);
+    }
+  }
+  return { lines: finalOut, folded: true };
 }

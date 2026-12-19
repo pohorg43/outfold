@@ -79,8 +79,34 @@ export function foldElfLeadingZeros(lines, rules) {
     return l;
   });
 
+  // Collapse runs of >=3 consecutive `0x1 (NEEDED) Shared library: [...]` lines into a single lossless line
+  const NEEDED_RE = /^(\s*0x1\s+\(NEEDED\)\s+)Shared library:\s+\[([^\]]+)\]\s*$/;
+  const collapsed = [];
+  for (let i = 0; i < out.length; ) {
+    const m0 = out[i].match(NEEDED_RE);
+    if (m0) {
+      const libs = [m0[2]];
+      let j = i + 1;
+      while (j < out.length) {
+        const mj = out[j].match(NEEDED_RE);
+        if (!mj) break;
+        libs.push(mj[2]);
+        j++;
+      }
+      if (libs.length >= 3) {
+        changed = true;
+        collapsed.push(`${m0[1]}Shared libraries (${libs.length}): ${libs.join(', ')}`);
+      } else {
+        for (let k = i; k < j; k++) collapsed.push(out[k]);
+      }
+      i = j;
+    } else {
+      collapsed.push(out[i++]);
+    }
+  }
+
   if (changed) rules.add('elf-zeros');
-  return out;
+  return collapsed;
 }
 
 /**

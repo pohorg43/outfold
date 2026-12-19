@@ -64,7 +64,7 @@ outfold uninstall --yes               # remove all host delegates & shared runti
 
 | # | Category | Rules | Tier | Coverage |
 | :-: | :--- | :-: | :-: | :--- |
-| 1 | `terminal` | 8+1 | `lossless` | ANSI/OSC, \r progress, trailing spaces, dividers, column padding, ls -l owner hoisting, dot leaders, and blank lines (+ opt-in `hidden-unicode`) |
+| 1 | `terminal` | 8+1 | `lossless` + `smart` | ANSI/OSC, \r progress, trailing spaces, dividers, column padding, dot leaders & blank lines (lossless) + ls -l hoisting/compaction (lossless/smart) (+ opt-in `hidden-unicode`) |
 | 2 | `paths_dicts` | 11 | `lossless` | $HOME -> ~, $P..$P4 paths, path-tree, $U..$U3 URLs, $S1..$S8 symbols, $V1..$V4 literals, CSV/TSV $C1..$C8, prefix-group, grep/diff headers |
 | 3 | `structured_data` | 8 | `lossless` + `smart` | JSON compaction, Struct(k=v) & web/Markdown cleanup (lossless) + JSON/NDJSON/XML/ASCII tables to TSV (smart) |
 | 4 | `builds_tests` | 11 | `smart` | Gradle, .NET/MSBuild, Docker BuildKit, pytest/cargo/go/jest, rustc/clippy/gcc, winget, pip, apt, Maven |

@@ -328,7 +328,13 @@ export function createEngine(config = {}, deps = {}) {
             if (gl.usedSmart) needsRawRecall = true;
           }
         }
-        if (allow('ls-long')) lines = foldLsLongListings(lines, rules);
+        if (allow('ls-long')) {
+          const ls = foldLsLongListings(lines, rules, mode);
+          if (ls.folded) {
+            lines = ls.lines;
+            if (ls.usedSmart) needsRawRecall = true;
+          }
+        }
         if (allow('web-clean')) {
           const wb = foldWebMarkdown(lines, rules, mode);
           if (wb.changed) {

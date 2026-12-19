@@ -62,7 +62,7 @@ outfold uninstall --yes               # полное удаление делег
 
 | # | Категория | Правила | Уровень | Покрытие |
 | :-: | :--- | :-: | :-: | :--- |
-| 1 | `terminal` | 8+1 | `lossless` | ANSI/OSC, \r-прогресс, хвостовые пробелы, разделители, отступы колонок, ls -l шапки, точечные отбивки и пустые строки (+ опционально `hidden-unicode`) |
+| 1 | `terminal` | 8+1 | `lossless` + `smart` | ANSI/OSC, \r-прогресс, хвостовые пробелы, разделители, отступы колонок, точечные отбивки и пустые строки (lossless) + ls -l шапки/компактизация (lossless/smart) (+ опционально `hidden-unicode`) |
 | 2 | `paths_dicts` | 11 | `lossless` | $HOME -> ~, пути $P..$P4, path-tree, URL $U..$U3, символы $S1..$S8, литералы $V1..$V4, CSV/TSV $C1..$C8, prefix-group, grep/diff заголовки |
 | 3 | `structured_data` | 8 | `lossless` + `smart` | Компактный JSON, Struct(k=v), Markdown/web очистка (lossless) + JSON/NDJSON/XML/ASCII таблицы в TSV (smart) |
 | 4 | `builds_tests` | 11 | `smart` | Gradle, .NET/MSBuild, Docker BuildKit, pytest/cargo/go/jest, rustc/clippy/gcc, winget, pip, apt, Maven |

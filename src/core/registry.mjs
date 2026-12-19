@@ -6,12 +6,12 @@
 export const CATEGORIES = Object.freeze([
   {
     id: 'terminal',
-    tier: 'lossless',
+    tier: 'mixed',
     rules: ['ansi', 'cr-progress', 'trailing-ws', 'dividers', 'col-padding', 'dot-leaders', 'ls-long', 'blank-lines', 'hidden-unicode'],
     title: { ru: 'Гигиена терминала', en: 'Terminal Hygiene' },
     desc: {
-      ru: 'ANSI/OSC, \\r-прогресс, хвостовые пробелы, разделители, отступы колонок, ls -l шапки, точечные отбивки и пустые строки',
-      en: 'ANSI/OSC, \\r progress, trailing spaces, dividers, column padding, ls -l owner hoisting, dot leaders, and blank lines'
+      ru: 'ANSI/OSC, \\r-прогресс, хвостовые пробелы, разделители, отступы колонок, точечные отбивки и пустые строки (lossless) + ls -l шапки/компактизация (lossless/smart)',
+      en: 'ANSI/OSC, \\r progress, trailing spaces, dividers, column padding, dot leaders & blank lines (lossless) + ls -l hoisting/compaction (lossless/smart)'
     }
   },
   {
