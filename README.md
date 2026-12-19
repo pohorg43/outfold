@@ -6,6 +6,24 @@
 
 Deterministic, zero-build **tool-output compressor** for AI coding agents (**Antigravity**, **OpenCode 1.x & 2.x**, **Pi**, **Claude Code**, and universal CLI) — pure modular Node.js ESM (`>= 18`), 100% offline runtime, shared runtime + thin 30-line host delegates, unified alternate-screen TUI, and a modular lossless & smart compression pipeline.
 
+## Why outfold? (vs RTK & tokf)
+
+`rtk` and `tokf` rely on **command-specific filters** (Rust handlers or TOML rules). That works well for known CLIs (`git status`, `cargo test`), but falls back to raw output on everything else — custom scripts, adb/system logs, JSON/CSV dumps, disassembly, and MCP responses — or drops signal when a template is too aggressive.
+
+**`outfold` compresses output by structure, not by command name — and pairs with RTK instead of replacing it:**
+
+| Capability | `outfold` | `rtk` | `tokf` |
+| :--- | :---: | :---: | :---: |
+| Arbitrary CLIs, scripts & raw logs (no per-command templates) | **Yes** | Fallback / raw | Needs TOML filter |
+| MCP tool outputs (safe policy, file-IO immutable) | **Yes** | No | No |
+| Strict reversible `lossless` mode (`richness = 1.0`) | **Yes** | No | No |
+| CI-enforced invariants (determinism, idempotency, buried errors, diff/JSON safety) | **Yes** | Partial | Per-filter |
+| Built-in cascade with RTK (auto-bypasses lossy RTK rewrites like `find`/`diff`/`grep`) | **Yes** | — | Manual |
+| Multi-agent out of the box (Antigravity, OpenCode, Pi, Claude Code, CLI) | **Yes** | Mostly Claude/CLI | Mostly Claude/CLI |
+| Zero-build pure Node.js ESM (no Rust binary / native deps) | **Yes** | Rust binary | Rust binary |
+
+> **Already using RTK?** Keep it. `outfold` runs an optional `rtk → outfold` cascade: RTK handles the commands it compresses cleanly (`git status`, `docker ps`, `kubectl`), while `outfold` takes over commands where RTK drops detail (`find`, `grep`/`rg`, `git diff`, `ls -la`, `cat`, `curl`) and folds everything RTK doesn't cover.
+
 ## Quick Start
 
 ```bash
