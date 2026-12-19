@@ -10,6 +10,8 @@ import { detectAllHosts } from '../src/adapters/index.mjs';
 
 const BIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/outfold.mjs');
 
+const SUPPORTS_NATIVE_TS = Number(process.versions.node.split('.')[0]) >= 22;
+
 test('Thin adapters (agy, opencode, pi, claude) lifecycle and scriptable CLI commands', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'outfold-e2e-'));
   const fakeHome = path.join(tmp, 'userhome');
@@ -50,7 +52,7 @@ test('Thin adapters (agy, opencode, pi, claude) lifecycle and scriptable CLI com
       assert.equal(doc.ok, true);
     });
 
-    await t.test('OpenCode delegate filters bash, protects read_file, and preserves JSON in Code Mode', async () => {
+    await t.test('OpenCode delegate filters bash, protects read_file, and preserves JSON in Code Mode', { skip: !SUPPORTS_NATIVE_TS && 'Node >= 22 required to import .ts delegate directly' }, async () => {
       const oc = detectAllHosts(env).find((h) => h.adapter.id === 'opencode').state;
       assert.equal(oc.installed, true);
       const prevEnv = { OUTFOLD_HOME: process.env.OUTFOLD_HOME, OUTFOLD_CONFIG_DIR: process.env.OUTFOLD_CONFIG_DIR };
@@ -80,7 +82,7 @@ test('Thin adapters (agy, opencode, pi, claude) lifecycle and scriptable CLI com
       }
     });
 
-    await t.test('Pi delegate filters bash, preserves structuredContent, and skips read', async () => {
+    await t.test('Pi delegate filters bash, preserves structuredContent, and skips read', { skip: !SUPPORTS_NATIVE_TS && 'Node >= 22 required to import .ts delegate directly' }, async () => {
       const pi = detectAllHosts(env).find((h) => h.adapter.id === 'pi').state;
       const prevEnv = { OUTFOLD_HOME: process.env.OUTFOLD_HOME, OUTFOLD_CONFIG_DIR: process.env.OUTFOLD_CONFIG_DIR };
       process.env.OUTFOLD_HOME = env.OUTFOLD_HOME;

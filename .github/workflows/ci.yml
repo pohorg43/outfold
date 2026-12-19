@@ -38,5 +38,5 @@ jobs:
       - run: npm run docs:check
       - run: npm test
       - run: node ./bin/outfold.mjs --help
-      - run: node ./bin/outfold.mjs doctor --json
+      - run: node ./bin/outfold.mjs init --yes --dry-run
       - run: npm run pack -- --out dist-smoke

@@ -58,7 +58,8 @@ function buildSection(lang) {
 
 function syncFile(relPath, lang, checkOnly) {
   const absPath = path.join(ROOT, relPath);
-  const current = fs.readFileSync(absPath, 'utf8');
+  const currentRaw = fs.readFileSync(absPath, 'utf8');
+  const current = currentRaw.replace(/\r\n/g, '\n');
   const startIdx = current.indexOf(START_MARKER);
   const endIdx = current.indexOf(END_MARKER);
 
