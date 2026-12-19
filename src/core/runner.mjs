@@ -18,15 +18,28 @@ import { formatRecallLabel, recordStatDetached, saveRawOutput } from '../storage
 
 const BIN_SCRIPT = fileURLToPath(new URL('../../bin/outfold.mjs', import.meta.url));
 
+function buildPowerShellArgs(cmd) {
+  const script = [
+    '$global:LASTEXITCODE = 0',
+    cmd,
+    '$__of_ok = $?',
+    '$__of_ec = $LASTEXITCODE',
+    'if ($null -ne $__of_ec -and $__of_ec -ne 0) { exit [int]$__of_ec }',
+    'if (-not $__of_ok) { exit 1 }',
+    'exit 0'
+  ].join('\n');
+  return ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')];
+}
+
 function detectWindowsShell(cmd, pref = 'auto') {
   if (pref === 'cmd') return { bin: process.env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', cmd] };
-  if (pref === 'powershell') return { bin: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-Command', cmd] };
+  if (pref === 'powershell') return { bin: 'powershell.exe', args: buildPowerShellArgs(cmd) };
   const isCmdOnly =
     /%\w+%/.test(cmd) ||
     /^\s*(?:dir\s+\/[a-z]|set\s+[A-Za-z_][A-Za-z0-9_]*=.*\s*&&|if\s+errorlevel\b|type\s+\S|findstr\b)/i.test(cmd);
   return isCmdOnly
     ? { bin: process.env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', cmd] }
-    : { bin: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-Command', cmd] };
+    : { bin: 'powershell.exe', args: buildPowerShellArgs(cmd) };
 }
 
 export function buildWrappedCommand(cmd, { host = 'cli', env = process.env, config = null } = {}) {
