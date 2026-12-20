@@ -4,7 +4,7 @@
 
 export const ANSI_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
 
-export const DIVIDER_RE = /^([ \t]*)([-=_*─═~]{12,})$/;
+export const DIVIDER_RE = /^([ \t]*(?:\d+[:|][ \t]*)?[|+]?[ \t]*)([-=_*─═~]{12,})([|+]?)$/;
 
 export function trimTrailingHorizWs(line) {
   let end = line.length;
@@ -21,7 +21,7 @@ export function trimTrailingHorizWs(line) {
  * ('...', "...", and balanced Markdown `...` code spans).
  * Preserves leading indentation and quoted literals byte-for-byte.
  */
-export function collapsePaddingOutsideQuotes(line) {
+export function collapsePaddingOutsideQuotes(line, mode = 'lossless') {
   let out = '';
   let quote = null;
   let seenNonWs = false;
@@ -70,7 +70,7 @@ export function collapsePaddingOutsideQuotes(line) {
       if (run >= 2 && j < line.length && line[j] === '\t') {
         // Drop redundant spaces immediately preceding a tab column separator (e.g. llvm-objdump -d)
       } else if (run >= 3 && j < line.length) {
-        out += '  ';
+        out += mode === 'smart' ? ' ' : '  ';
       } else {
         out += line.slice(i, j);
       }

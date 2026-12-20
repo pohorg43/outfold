@@ -24,7 +24,7 @@ const RTK_CANDIDATE_RE =
 
 // Segments where `outfold` MUST own compression (never delegate to `rtk rewrite`)
 const RTK_BYPASS_SEGMENT_RE =
-  /^(?:(?:\.{1,2}[/\\]|[/\\]|(?:[A-Za-z]:[/\\]))?(?:[^\s/\\]+[/\\])*)?(?:(?:find|grep|egrep|fgrep|rg|ast-grep|cat|head|tail|diff|wc|curl)(?:\.exe)?(?=\s|$)|git(?:\.exe)?\s+(?:(?:-[Cc]\s+\S+|-\S+)\s+)*diff(?=\s|$)|ls(?:\.exe)?\s+(?:.*\s)?-[a-zA-Z]*l)/i;
+  /^(?:(?:\.{1,2}[/\\]|[/\\]|(?:[A-Za-z]:[/\\]))?(?:[^\s/\\]+[/\\])*)?(?:(?:find|grep|egrep|fgrep|rg|ast-grep|cat|head|tail|diff|wc|curl)(?:\.exe)?(?=\s|$)|git(?:\.exe)?\s+(?:(?:-[Cc]\s+\S+|-\S+)\s+)*(?:diff(?=\s|$)|log(?:\s+.*)?\s(?:-p\b|--patch\b))|ls(?:\.exe)?\s+(?:.*\s)?-[a-zA-Z]*l)/i;
 
 export function findRtkBin(env = process.env) {
   if (env.RTK_BIN !== undefined) {

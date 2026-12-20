@@ -38,19 +38,22 @@ export function foldRepeatedDeepPathPrefix(text, rules, allow = () => true, home
 
   const findBestPrefix = (srcText) => {
     const dirCounts = new Map();
-    const pathRe = /(?:^|[\s:'"(,]|file:\/\/)((?:~|\/[a-zA-Z0-9._-]+|[a-zA-Z0-9._-]+)(?:\/[a-zA-Z0-9._-]+){2,}\/)/g;
+    const pathRe = /(?:^|[\s:'"(,]|file:\/\/)((?:~|\$P|\/[a-zA-Z0-9._-]+|[a-zA-Z0-9._-]+)(?:\/[a-zA-Z0-9._-]+){2,}\/)/g;
     let m;
     while ((m = pathRe.exec(srcText)) !== null) {
       const p = m[1];
-      if (p.startsWith('$P')) continue;
+      if (p.startsWith('.../') || p.startsWith('...\\')) continue;
+      if (p.startsWith('$P2') || p.startsWith('$P3') || p.startsWith('$P4')) continue;
+      if (p.startsWith('$P') && p.slice(0, 3) !== '$P/') continue;
       // Skip network URLs like https://host/a/b/, but DO fold local `file:///path/to/src/` URIs (kotlinc/Gradle)
       const prefixStart = m.index + (m[0].length - p.length);
       if (prefixStart >= 3 && srcText.slice(prefixStart - 3, prefixStart) === '://') {
         const schemeSlice = srcText.slice(Math.max(0, prefixStart - 10), prefixStart).toLowerCase();
         if (!schemeSlice.endsWith('file')) continue;
       }
+      const minLen = p.startsWith('$P/') ? 18 : 22;
       let cand = p;
-      while (cand.length >= 22) {
+      while (cand.length >= minLen) {
         dirCounts.set(cand, (dirCounts.get(cand) || 0) + 1);
         const prevSlash = cand.lastIndexOf('/', cand.length - 2);
         if (prevSlash <= 1) break;
@@ -94,14 +97,17 @@ export function foldRepeatedDeepPathPrefix(text, rules, allow = () => true, home
   };
 
   const pathTags = ['$P', '$P2', '$P3', '$P4'];
-  const minPathSavings = [80, 90, 100, 110];
+  const minPathSavings = [80, 60, 70, 80];
+  const usedPrefixes = new Set();
   if (cur.includes('/') || cur.includes('\\')) {
     for (let i = 0; i < pathTags.length; i++) {
       const found = findBestPrefix(cur);
       if (!found.bestPrefix || found.bestSavings < minPathSavings[i]) break;
+      if (usedPrefixes.has(found.bestPrefix)) break;
       const sep = found.bestPrefix.endsWith('\\') ? '\\' : '/';
       const tok = `${pathTags[i]}${sep}`;
       if (cur.includes(tok)) continue;
+      usedPrefixes.add(found.bestPrefix);
       cur = cur.split(found.bestPrefix).join(tok);
       legends.push(`${pathTags[i]} = ${found.bestPrefix.slice(0, -1)}`);
       rules.add('path-prefix');
@@ -845,13 +851,15 @@ export function foldPathTree(text, rules) {
  * lines outside hunks and removes duplicate `diff --git a/<P> b/<P>` lines when followed
  * immediately by matching `--- a/<P>` and `+++ b/<P>` headers (preserving `index` and all hunks).
  */
-export function foldDiffHeaders(lines, rules) {
+export function foldDiffHeaders(lines, rules, allow = () => true) {
   const STAT_LINE_RE = /^(\s*)(\S+)\s{2,}\|\s+(\d+(?:\s+[+-]+)?|Bin\s+\d+\s*->\s*\d+\s*bytes)\s*$/;
   const DIFF_GIT_RE = /^diff --git a\/(.+) b\/(.+)$/;
+  const HDR_PATH_RE = /^(?:---\s+[ab]\/|\+\+\+\s+[ab]\/|diff --git\s+[ab]\/)/;
 
   let inHunk = false;
   let changed = false;
   const out = [];
+  const headerIdx = [];
 
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
@@ -871,9 +879,13 @@ export function foldDiffHeaders(lines, rules) {
         const compact = `${sm[1]}${sm[2]} | ${sm[3]}`;
         if (compact.length < l.length) {
           changed = true;
+          headerIdx.push(out.length);
           out.push(compact);
           continue;
         }
+        headerIdx.push(out.length);
+        out.push(l);
+        continue;
       }
 
       // 2. Drop duplicate `diff --git a/<P> b/<P>` when identical paths appear verbatim in `--- a/<P>` / `+++ b/<P>`
@@ -892,13 +904,198 @@ export function foldDiffHeaders(lines, rules) {
           continue;
         }
       }
+      if (HDR_PATH_RE.test(l)) headerIdx.push(out.length);
     }
 
     out.push(l);
   }
 
+  // 3. Reversible `$P` prefix hoisting strictly on non-hunk header lines (never mutates `@@`/`+`/`-`/` ` hunks)
+  if (allow('path-prefix') && headerIdx.length >= 4 && !out[0]?.startsWith('[$P = ')) {
+    const dirCounts = new Map();
+    const hdrPathRe = /(?:^|[\s/])((?:[a-zA-Z0-9._-]+)(?:\/[a-zA-Z0-9._-]+){2,}\/)/g;
+    for (const idx of headerIdx) {
+      const line = out[idx];
+      hdrPathRe.lastIndex = 0;
+      let m;
+      while ((m = hdrPathRe.exec(line)) !== null) {
+        let cand = m[1];
+        if (cand.startsWith('.../') || cand.startsWith('$P')) continue;
+        while (cand.length >= 22) {
+          dirCounts.set(cand, (dirCounts.get(cand) || 0) + 1);
+          const prevSlash = cand.lastIndexOf('/', cand.length - 2);
+          if (prevSlash <= 1) break;
+          const parent = cand.slice(0, prevSlash + 1);
+          if ((parent.match(/\//g) || []).length < 3) break;
+          cand = parent;
+        }
+      }
+    }
+    let bestPrefix = '';
+    let bestSavings = 0;
+    for (const [prefix, count] of dirCounts.entries()) {
+      if (count >= 4) {
+        const savings = (prefix.length - 3) * count - (prefix.length + 10);
+        if (savings > bestSavings) {
+          bestSavings = savings;
+          bestPrefix = prefix;
+        }
+      }
+    }
+    if (bestPrefix && bestSavings >= 80) {
+      for (const idx of headerIdx) {
+        out[idx] = out[idx].split(bestPrefix).join('$P/');
+      }
+      out.unshift(`[$P = ${bestPrefix.slice(0, -1)}]`);
+      rules.add('path-prefix');
+      changed = true;
+    }
+  }
+
   if (changed) rules.add('diff-hdr');
   return changed ? out : lines;
+}
+
+/**
+ * SMART: Compacts search outputs (`fast_batch_search`, `grep`, `rg`):
+ *  - Shortens long echoed query regexes in `## Query N [type] <pat>` headers (>100 chars)
+ *  - Strips leading/post-colon indentation on match/context lines (`  865:        code` -> `865: code`)
+ *  - Hoists duplicate `import ...` match lines within each query block and prunes emptied file headers
+ *  - Merges identical match bodies within the same file block (`312,317,330: HardwareBentoTile(`)
+ */
+export function foldSearchResults(lines, rules, ctx = {}) {
+  if (!lines || lines.length < 3) return { lines, folded: false };
+  // Never touch `read_file` outputs
+  for (let i = 0; i < Math.min(5, lines.length); i++) {
+    if (lines[i].startsWith('Showing lines ')) return { lines, folded: false };
+  }
+
+  const QUERY_HDR_RE = /^(## Query \d+ \[[a-z]+\] )(.+?)(\s+\(in [^)]+\))?$/;
+  const hasQueryHdr = lines.some((l) => QUERY_HDR_RE.test(l));
+  const isSearchCmd = Boolean(ctx.cmd && /batch_search|grep|\brg\b/i.test(ctx.cmd));
+  if (!hasQueryHdr) {
+    if (!isSearchCmd) return { lines, folded: false };
+    let matchLines = 0;
+    for (let i = 0; i < lines.length && matchLines < 3; i++) {
+      if (/^[ \t]+\d+:\s*\S/.test(lines[i])) matchLines++;
+    }
+    if (matchLines < 3) return { lines, folded: false };
+  }
+
+  const FILE_HDR_RE = /^(?!\s)(?!\[)(?!##\s)(?!Created At:)(?!Completed At:)(\S+\.[A-Za-z0-9_]{1,12}|\S+\/\S+)$/;
+  const MATCH_LINE_RE = /^([ \t]*)(\d+(?:,\d+)*)([:-])([ \t]*)(\S.*)$/;
+  let rawChars = 0;
+  for (const l of lines) rawChars += l.length + 1;
+
+  // Split into sections: preamble + one section per `## Query` (or single section if no query headers)
+  const sections = [];
+  let cur = { header: null, body: [] };
+  for (const l of lines) {
+    if (QUERY_HDR_RE.test(l)) {
+      if (cur.header !== null || cur.body.length) sections.push(cur);
+      let hdr = l;
+      const qm = l.match(QUERY_HDR_RE);
+      if (qm && l.length > 100 && qm[2].length > 64 && !qm[2].endsWith('…')) {
+        hdr = `${qm[1]}${qm[2].slice(0, 61).trimEnd()}…${qm[3] || ''}`;
+      }
+      cur = { header: hdr, body: [] };
+    } else {
+      cur.body.push(l);
+    }
+  }
+  if (cur.header !== null || cur.body.length) sections.push(cur);
+
+  const out = [];
+  for (const sec of sections) {
+    if (sec.header !== null) out.push(sec.header);
+    // Group body into file blocks + loose lines
+    const blocks = [];
+    let curFile = null;
+    for (const l of sec.body) {
+      if (FILE_HDR_RE.test(l)) {
+        curFile = { path: l, entries: [] };
+        blocks.push({ type: 'file', data: curFile });
+      } else if (curFile && MATCH_LINE_RE.test(l)) {
+        const m = l.match(MATCH_LINE_RE);
+        curFile.entries.push({ num: m[2], sep: m[3], code: m[5], raw: l });
+      } else {
+        curFile = null;
+        blocks.push({ type: 'line', data: l });
+      }
+    }
+
+    // Count duplicate `import ` match lines across files in this query block
+    const importMap = new Map();
+    const basenames = new Map();
+    for (const b of blocks) {
+      if (b.type !== 'file') continue;
+      const p = b.data.path;
+      const bn = p.split('/').pop();
+      basenames.set(bn, (basenames.get(bn) || 0) + 1);
+      for (const e of b.data.entries) {
+        if (e.sep === ':' && e.code.startsWith('import ')) {
+          const list = importMap.get(e.code) || [];
+          list.push({ path: p, num: e.num });
+          importMap.set(e.code, list);
+        }
+      }
+    }
+    const hoistedImports = new Set();
+    const hoistedLines = [];
+    for (const [stmt, refs] of importMap.entries()) {
+      if (refs.length >= 2) {
+        hoistedImports.add(stmt);
+        const refStr = refs
+          .map((r) => {
+            const parts = r.path.split('/');
+            const bn = parts[parts.length - 1];
+            const label = (basenames.get(bn) || 0) > 1 && parts.length >= 2 ? parts.slice(-2).join('/') : bn;
+            return `${label}:${r.num}`;
+          })
+          .join(', ');
+        hoistedLines.push(`[import ${stmt.slice(7)} -> ${refStr}]`);
+      }
+    }
+
+    // Emit blocks with trimmed indentation, hoisted imports removed, and same-file duplicate hits merged
+    for (const b of blocks) {
+      if (b.type === 'line') {
+        out.push(b.data);
+        continue;
+      }
+      const kept = b.data.entries.filter((e) => !(e.sep === ':' && hoistedImports.has(e.code)));
+      if (kept.length === 0) continue;
+      out.push(b.data.path);
+
+      // Merge identical `:` match bodies within the same file block
+      const codeCounts = new Map();
+      const codeNums = new Map();
+      for (const e of kept) {
+        if (e.sep !== ':') continue;
+        codeCounts.set(e.code, (codeCounts.get(e.code) || 0) + 1);
+        const arr = codeNums.get(e.code) || [];
+        arr.push(e.num);
+        codeNums.set(e.code, arr);
+      }
+      const emittedCode = new Set();
+      for (const e of kept) {
+        if (e.sep === ':' && (codeCounts.get(e.code) || 0) >= 2) {
+          if (emittedCode.has(e.code)) continue;
+          emittedCode.add(e.code);
+          out.push(`${codeNums.get(e.code).join(',')}: ${e.code}`);
+        } else {
+          out.push(`${e.num}${e.sep} ${e.code}`);
+        }
+      }
+    }
+    for (const hl of hoistedLines) out.push(hl);
+  }
+
+  let outChars = 0;
+  for (const l of out) outChars += l.length + 1;
+  if (outChars >= rawChars) return { lines, folded: false };
+  rules.add('search-compact');
+  return { lines: out, folded: true };
 }
 
 function splitCsvRow(line) {

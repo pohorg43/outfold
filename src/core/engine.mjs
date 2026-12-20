@@ -14,13 +14,13 @@ import { createRuleGate, CATEGORIES, OPT_IN_RULES, ALL_RULES, CATEGORY_IDS, RULE
 import { detectAlreadyFiltered } from '../policy/foreign-filters.mjs';
 
 import { ANSI_RE, DIVIDER_RE, trimTrailingHorizWs, collapsePaddingOutsideQuotes, collapseDotLeaders, foldLsLongListings, revealHiddenUnicode } from '../rules/terminal.mjs';
-import { foldRepeatedDeepPathPrefix, foldRepeatedUrlPrefix, foldRepeatedSymbols, foldRepeatedLiterals, foldDelimitedTableDict, foldRepeatedLinePrefixes, foldGrepByFile, foldSameValueSuffixRuns, foldPathTree, foldDiffHeaders } from '../rules/paths-dicts.mjs';
+import { foldRepeatedDeepPathPrefix, foldRepeatedUrlPrefix, foldRepeatedSymbols, foldRepeatedLiterals, foldDelimitedTableDict, foldRepeatedLinePrefixes, foldGrepByFile, foldSameValueSuffixRuns, foldPathTree, foldDiffHeaders, foldSearchResults } from '../rules/paths-dicts.mjs';
 import { tryCompactJsonBlock, compactEmbeddedJsonBlocks, compactNdjsonLines, foldAsciiTables, foldStructRecords, foldXmlTables, foldNdjsonTables, foldWebMarkdown } from '../rules/structured.mjs';
 import { foldPipSatisfied, dedupPythonWarnings, foldPytestPassed, foldGradleTasks, foldAptProgress, foldBuildProgress, foldDotnetMsbuild, foldDockerBuildkit, foldTestRunners, foldBlockProgress, foldCompilerDiagnostics } from '../rules/builds-tests.mjs';
 import { foldSyslogHeaders, foldLogcatHeaders, foldIsoLogHeaders, foldAccessLogHeaders, foldGitLog, foldRepeatedLongLines, normalizeLogSignature, foldFsErrorFloods, foldAccidentalUsageWalls } from '../rules/logs-errors.mjs';
-import { foldPythonTracebacks, foldJvmStackTraces, foldNodeStackTraces, foldPsAndJvmNoise } from '../rules/stacks-procs.mjs';
+import { foldPythonTracebacks, foldJvmStackTraces, foldNodeStackTraces, foldPsAndJvmNoise, foldPsProcessRows } from '../rules/stacks-procs.mjs';
 import { matchUniformHexLine, foldElfLeadingZeros, foldDisasmSelfSymbols, foldDisasmNopSleds, foldDisasmOpcodes, foldJavapBoilerplate } from '../rules/binary-re.mjs';
-import { rleRepeatedArrayLiterals, foldMiddleToBudget } from '../rules/budgets.mjs';
+import { rleRepeatedArrayLiterals, foldMiddleToBudget, foldDiffToBudget } from '../rules/budgets.mjs';
 
 export { CATEGORIES, OPT_IN_RULES, ALL_RULES, CATEGORY_IDS, RULE_TO_CATEGORY, createRuleGate, isBinaryBuffer };
 
@@ -299,7 +299,7 @@ export function createEngine(config = {}, deps = {}) {
     if (!isDiff && allow('url-prefix')) text = foldRepeatedUrlPrefix(text, rules);
 
     let lines = text.split('\n');
-    if (isDiff && allow('diff-hdr')) lines = foldDiffHeaders(lines, rules);
+    if (isDiff && allow('diff-hdr')) lines = foldDiffHeaders(lines, rules, allow);
 
     // Smart disasm opcode stripping before col-padding
     if (!isDiff && mode === 'smart' && allow('disasm-opcodes')) {
@@ -346,6 +346,10 @@ export function createEngine(config = {}, deps = {}) {
         if (allow('elf-zeros')) lines = foldElfLeadingZeros(lines, rules);
         if (allow('disasm-nop-sled')) lines = foldDisasmNopSleds(lines, rules);
         if (allow('grep-group')) lines = foldGrepByFile(lines, rules);
+        if (mode === 'smart' && allow('search-compact')) {
+          const sc = foldSearchResults(lines, rules, ctx);
+          if (sc.folded) lines = sc.lines;
+        }
         if (allow('syslog-hdr')) lines = foldSyslogHeaders(lines, rules);
         if (allow('ascii-table')) {
           const at = foldAsciiTables(lines, rules, mode);
@@ -379,7 +383,7 @@ export function createEngine(config = {}, deps = {}) {
         const dm = cur.match(DIVIDER_RE);
         if (dm) {
           rules.add('dividers');
-          return `${dm[1]}${dm[2][0].repeat(8)}`;
+          return `${dm[1]}${dm[2][0].repeat(8)}${dm[3] || ''}`;
         }
       }
       if (allow('dot-leaders')) {
@@ -390,7 +394,7 @@ export function createEngine(config = {}, deps = {}) {
         }
       }
       if (allow('col-padding') && !cur.startsWith('[prefix (')) {
-        const padded = collapsePaddingOutsideQuotes(cur);
+        const padded = collapsePaddingOutsideQuotes(cur, mode);
         if (padded.length !== cur.length) {
           rules.add('col-padding');
           cur = padded;
@@ -469,6 +473,10 @@ export function createEngine(config = {}, deps = {}) {
         const psClean = foldPsAndJvmNoise(lines, rules, allow);
         lines = psClean.lines;
         if (psClean.folded) needsRawRecall = true;
+      }
+      if (!isDiff && allow('ps-collapse')) {
+        const psRows = foldPsProcessRows(lines, rules);
+        if (psRows.folded) lines = psRows.lines;
       }
       if (allow('log-dedup')) {
         const sigCache = lines.map((l) => (l.trim().length > 12 ? normalizeLogSignature(l) : l));
@@ -572,7 +580,20 @@ export function createEngine(config = {}, deps = {}) {
       let preFoldChars = 0;
       for (const l of effLines) preFoldChars += l.length + 1;
 
-      if ((canLineFold && effLines.length > maxLines) || (canCharFold && effLines.length >= 6 && preFoldChars > maxChars)) {
+      if (isDiff) {
+        if (allow('diff-budget') && preFoldChars > maxChars) {
+          const rawInfo = persistRecall();
+          rawPath = rawInfo.path;
+          const recallLabel = formatRecall(rawInfo);
+          const foldedDiff = foldDiffToBudget(effLines, rules, {
+            maxChars,
+            recallNote: recallLabel || ''
+          });
+          if (foldedDiff) {
+            lines = [...foldedDiff, ...(hasTrailingEmpty ? [''] : [])];
+          }
+        }
+      } else if ((canLineFold && effLines.length > maxLines) || (canCharFold && effLines.length >= 6 && preFoldChars > maxChars)) {
         const rawInfo = persistRecall();
         rawPath = rawInfo.path;
         const recallLabel = formatRecall(rawInfo);
@@ -619,7 +640,7 @@ export function createEngine(config = {}, deps = {}) {
     if (hadTrailingNewline && !candidate.endsWith('\n')) candidate += '\n';
 
     // Phase 4: Post-guards
-    const guard = enforcePostGuards(rawText, candidate, { isDiff, hadRules: rules.size > 0 });
+    const guard = enforcePostGuards(rawText, candidate, { isDiff, hadRules: rules.size > 0, allowDiffBudget: rules.has('diff-budget') });
     if (!guard.ok) {
       return { text: rawText, changed: false, rawChars, outChars: rawChars, savedChars: 0, rules: [], rawPath: '' };
     }

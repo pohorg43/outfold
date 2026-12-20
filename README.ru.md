@@ -58,18 +58,18 @@ outfold uninstall --yes               # полное удаление делег
 - **100% офлайн-рантайм:** никакой HTTP-телеметрии; текст выводов никогда не сохраняется в файлы статистики.
 
 <!-- outfold:categories:start -->
-## Категории сжатия (8 категорий · 64 по умолчанию + 1 опционально)
+## Категории сжатия (8 категорий · 67 по умолчанию + 1 опционально)
 
 | # | Категория | Правила | Уровень | Покрытие |
 | :-: | :--- | :-: | :-: | :--- |
 | 1 | `terminal` | 8+1 | `lossless` + `smart` | ANSI/OSC, \r-прогресс, хвостовые пробелы, разделители, отступы колонок, точечные отбивки и пустые строки (lossless) + ls -l шапки/компактизация (lossless/smart) (+ опционально `hidden-unicode`) |
-| 2 | `paths_dicts` | 11 | `lossless` | $HOME -> ~, пути $P..$P4, path-tree, URL $U..$U3, символы $S1..$S8, литералы $V1..$V4, CSV/TSV $C1..$C8, prefix-group, grep/diff заголовки |
+| 2 | `paths_dicts` | 12 | `lossless` + `smart` | $HOME -> ~, пути $P..$P4, path-tree, URL $U..$U3, символы $S1..$S8, литералы $V1..$V4, CSV/TSV $C1..$C8, prefix-group, grep/diff заголовки (lossless) + сжатие результатов поиска (smart) |
 | 3 | `structured_data` | 8 | `lossless` + `smart` | Компактный JSON, Struct(k=v), Markdown/web очистка (lossless) + JSON/NDJSON/XML/ASCII таблицы в TSV (smart) |
 | 4 | `builds_tests` | 11 | `smart` | Gradle, .NET/MSBuild, Docker BuildKit, pytest/cargo/go/jest, rustc/clippy/gcc, winget, pip, apt, Maven |
 | 5 | `logs_errors` | 11 | `lossless` + `smart` | Шапки logcat/ISO/syslog/access-log, git-log, повторы строк (lossless) + дедупликация логов, Permission denied и usage-стены (smart) |
-| 6 | `stacks_processes` | 3 | `smart` | Свёртка фреймворковых кадров Python/Node/JVM, очистка ps-обёрток и серий --add-opens |
+| 6 | `stacks_processes` | 4 | `smart` | Свёртка фреймворковых кадров Python/Node/JVM, очистка ps-обёрток, вынесение колонок ps -Af и серий --add-opens |
 | 7 | `binary_re` | 7 | `lossless` + `smart` | Нули/FF hexdump, ELF64, <.+0x..>, nop-следы (lossless) + сырые опкоды дизасма и javap -v (smart) |
-| 8 | `budgets` | 5 | `smart` | Адаптивная свёртка середины, обрезка >4KB строк/блобов и RLE однородных массивов |
+| 8 | `budgets` | 6 | `smart` | Адаптивная свёртка середины, бюджет крупных diff (stat + ханки + raw-cache), обрезка >4KB строк/блобов и RLE однородных массивов |
 <!-- outfold:categories:end -->
 
 ## Конфигурация (`schemaVersion: 1`)

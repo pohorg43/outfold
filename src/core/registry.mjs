@@ -16,12 +16,12 @@ export const CATEGORIES = Object.freeze([
   },
   {
     id: 'paths_dicts',
-    tier: 'lossless',
-    rules: ['home-prefix', 'path-prefix', 'path-tree', 'url-prefix', 'sym-dict', 'val-dict', 'csv-dict', 'prefix-group', 'grep-group', 'diff-hdr', 'group-same-value'],
+    tier: 'mixed',
+    rules: ['home-prefix', 'path-prefix', 'path-tree', 'url-prefix', 'sym-dict', 'val-dict', 'csv-dict', 'prefix-group', 'grep-group', 'search-compact', 'diff-hdr', 'group-same-value'],
     title: { ru: 'Пути и обратимые словари', en: 'Paths & Dictionaries' },
     desc: {
-      ru: '$HOME -> ~, пути $P..$P4, path-tree, URL $U..$U3, символы $S1..$S8, литералы $V1..$V4, CSV/TSV $C1..$C8, prefix-group, grep/diff заголовки',
-      en: '$HOME -> ~, $P..$P4 paths, path-tree, $U..$U3 URLs, $S1..$S8 symbols, $V1..$V4 literals, CSV/TSV $C1..$C8, prefix-group, grep/diff headers'
+      ru: '$HOME -> ~, пути $P..$P4, path-tree, URL $U..$U3, символы $S1..$S8, литералы $V1..$V4, CSV/TSV $C1..$C8, prefix-group, grep/diff заголовки (lossless) + сжатие результатов поиска (smart)',
+      en: '$HOME -> ~, $P..$P4 paths, path-tree, $U..$U3 URLs, $S1..$S8 symbols, $V1..$V4 literals, CSV/TSV $C1..$C8, prefix-group, grep/diff headers (lossless) + search result compaction (smart)'
     }
   },
   {
@@ -57,11 +57,11 @@ export const CATEGORIES = Object.freeze([
   {
     id: 'stacks_processes',
     tier: 'smart',
-    rules: ['tb-vendor', 'ps-self-wrapper', 'jvm-flags'],
+    rules: ['tb-vendor', 'ps-self-wrapper', 'ps-collapse', 'jvm-flags'],
     title: { ru: 'Стектрейсы и процессы', en: 'Stack Traces & Processes' },
     desc: {
-      ru: 'Свёртка фреймворковых кадров Python/Node/JVM, очистка ps-обёрток и серий --add-opens',
-      en: 'Python/Node/JVM vendor frame folding, ps wrapper cleanup, and --add-opens bursts'
+      ru: 'Свёртка фреймворковых кадров Python/Node/JVM, очистка ps-обёрток, вынесение колонок ps -Af и серий --add-opens',
+      en: 'Python/Node/JVM vendor frame folding, ps wrapper cleanup, ps -Af column hoisting, and --add-opens bursts'
     }
   },
   {
@@ -77,11 +77,11 @@ export const CATEGORIES = Object.freeze([
   {
     id: 'budgets',
     tier: 'smart',
-    rules: ['head-tail-fold', 'char-budget', 'long-line', 'long-blob', 'array-rle'],
+    rules: ['head-tail-fold', 'char-budget', 'diff-budget', 'long-line', 'long-blob', 'array-rle'],
     title: { ru: 'Бюджет контекста и блобы', en: 'Context Budgets & Blobs' },
     desc: {
-      ru: 'Адаптивная свёртка середины, обрезка >4KB строк/блобов и RLE однородных массивов',
-      en: 'Adaptive middle-folding, >4KB single-line/blob trimming, and homogeneous array RLE'
+      ru: 'Адаптивная свёртка середины, бюджет крупных diff (stat + ханки + raw-cache), обрезка >4KB строк/блобов и RLE однородных массивов',
+      en: 'Adaptive middle-folding, oversized diff budget (stat + hunks + raw-cache), >4KB single-line/blob trimming, and homogeneous array RLE'
     }
   }
 ]);

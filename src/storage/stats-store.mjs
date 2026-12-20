@@ -125,7 +125,7 @@ export function readRecentRows(limit = 50, env = process.env) {
 }
 
 const SETUP_SEG_RE = /^(?:set\b|cd\b|mkdir\b|chmod\b|chown\b|rm\b|cp\b|mv\b|touch\b|export\b|unset\b|true\b|echo\b|printf\b|[A-Za-z_][A-Za-z0-9_]*=)/i;
-const SUBCMD_BINS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'git', 'cargo', 'docker', 'kubectl', 'adb', 'go', 'dotnet', 'pip', 'pip3', 'uv']);
+const SUBCMD_BINS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'git', 'gh', 'cargo', 'docker', 'kubectl', 'adb', 'go', 'dotnet', 'pip', 'pip3', 'uv']);
 
 export function describeCommandBucket(rawCmd, tool = 'shell') {
   const t = String(tool || 'shell').toLowerCase();
@@ -143,8 +143,28 @@ export function describeCommandBucket(rawCmd, tool = 'shell') {
     const parts = clean.split(/\s+/);
     let base = path.basename(parts[0]).replace(/^['"(]+|['")]+$/g, '').replace(/\.(?:exe|cmd|bat)$/i, '').toLowerCase();
     if (!base || /^[0-9a-f]{8}-[0-9a-f-]{8,}$/i.test(base)) continue;
-    if (SUBCMD_BINS.has(base) && parts[1] && !parts[1].startsWith('-')) {
-      base = `${base} ${parts[1].toLowerCase()}`;
+    if (base === 'su') {
+      const cIdx = parts.indexOf('-c');
+      if (cIdx >= 0 && parts[cIdx + 1]) {
+        const inner = parts[cIdx + 1].replace(/^['"]+|['"]+$/g, '');
+        const innerVerb = path.basename(inner.split(/\s+/)[0] || '').replace(/^['"(]+|['")]+$/g, '').toLowerCase();
+        if (innerVerb && !innerVerb.startsWith('-')) base = `su ${innerVerb}`;
+      }
+    } else if (SUBCMD_BINS.has(base)) {
+      let j = 1;
+      while (j < parts.length) {
+        const tok = parts[j];
+        if (tok === '-C' || tok === '--git-dir' || tok === '--work-tree' || tok === '-R' || tok === '--repo') {
+          j += 2;
+          continue;
+        }
+        if (tok.startsWith('-')) {
+          j++;
+          continue;
+        }
+        base = `${base} ${tok.toLowerCase()}`;
+        break;
+      }
     }
     if (!verbs.includes(base)) verbs.push(base);
     if (verbs.length >= 2) break;

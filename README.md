@@ -60,18 +60,18 @@ outfold uninstall --yes               # remove all host delegates & shared runti
 - **100% Offline Runtime:** zero HTTP telemetry; raw output text is never persisted to stats files.
 
 <!-- outfold:categories:start -->
-## Compression Categories (8 Categories · 64 Default + 1 Opt-in)
+## Compression Categories (8 Categories · 67 Default + 1 Opt-in)
 
 | # | Category | Rules | Tier | Coverage |
 | :-: | :--- | :-: | :-: | :--- |
 | 1 | `terminal` | 8+1 | `lossless` + `smart` | ANSI/OSC, \r progress, trailing spaces, dividers, column padding, dot leaders & blank lines (lossless) + ls -l hoisting/compaction (lossless/smart) (+ opt-in `hidden-unicode`) |
-| 2 | `paths_dicts` | 11 | `lossless` | $HOME -> ~, $P..$P4 paths, path-tree, $U..$U3 URLs, $S1..$S8 symbols, $V1..$V4 literals, CSV/TSV $C1..$C8, prefix-group, grep/diff headers |
+| 2 | `paths_dicts` | 12 | `lossless` + `smart` | $HOME -> ~, $P..$P4 paths, path-tree, $U..$U3 URLs, $S1..$S8 symbols, $V1..$V4 literals, CSV/TSV $C1..$C8, prefix-group, grep/diff headers (lossless) + search result compaction (smart) |
 | 3 | `structured_data` | 8 | `lossless` + `smart` | JSON compaction, Struct(k=v) & web/Markdown cleanup (lossless) + JSON/NDJSON/XML/ASCII tables to TSV (smart) |
 | 4 | `builds_tests` | 11 | `smart` | Gradle, .NET/MSBuild, Docker BuildKit, pytest/cargo/go/jest, rustc/clippy/gcc, winget, pip, apt, Maven |
 | 5 | `logs_errors` | 11 | `lossless` + `smart` | logcat/ISO/syslog/access-log headers, git-log & line repeats (lossless) + log dedup, fs error floods & usage walls (smart) |
-| 6 | `stacks_processes` | 3 | `smart` | Python/Node/JVM vendor frame folding, ps wrapper cleanup, and --add-opens bursts |
+| 6 | `stacks_processes` | 4 | `smart` | Python/Node/JVM vendor frame folding, ps wrapper cleanup, ps -Af column hoisting, and --add-opens bursts |
 | 7 | `binary_re` | 7 | `lossless` + `smart` | All-00/FF hexdump, ELF64 zeros, <.+0x..>, nop sleds (lossless) + raw disasm opcodes & javap -v (smart) |
-| 8 | `budgets` | 5 | `smart` | Adaptive middle-folding, >4KB single-line/blob trimming, and homogeneous array RLE |
+| 8 | `budgets` | 6 | `smart` | Adaptive middle-folding, oversized diff budget (stat + hunks + raw-cache), >4KB single-line/blob trimming, and homogeneous array RLE |
 <!-- outfold:categories:end -->
 
 ## Configuration (`schemaVersion: 1`)

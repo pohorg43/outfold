@@ -131,9 +131,12 @@ export function foldPsAndJvmNoise(lines, rules, allow = () => true) {
 
   let curLines = lines;
   if (allow('ps-self-wrapper')) {
-    const nonSelf = lines.filter(
-      (l) => !(l.includes('AGY_FILTER_META=') && l.includes('lossless-filter.mjs') && PS_ROW_RE.test(l))
-    );
+    const nonSelf = lines.filter((l) => {
+      if (!PS_ROW_RE.test(l)) return true;
+      const isOldSelf = l.includes('AGY_FILTER_META=') && l.includes('lossless-filter.mjs');
+      const isNewSelf = l.includes('outfold.mjs') && l.includes('_exec-job');
+      return !(isOldSelf || isNewSelf);
+    });
     if (nonSelf.length < lines.length && nonSelf.some((l) => l.trim().length > 0)) {
       rules.add('ps-self-wrapper');
       curLines = nonSelf;
@@ -157,4 +160,93 @@ export function foldPsAndJvmNoise(lines, rules, allow = () => true) {
   });
 
   return { lines: curLines, folded };
+}
+
+/**
+ * SMART: Hoists dominant columns (`user`, `tty`, `stime`, `cpu`) across contiguous
+ * `ps -Af` / `ps -ef` runs (>=6 rows), working with OR without a header row.
+ */
+const PS_AF_RE = /^(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(\d{2}:\d{2}:\d{2})\s+(.+)$/;
+
+export function foldPsProcessRows(lines, rules) {
+  const out = [];
+  let folded = false;
+
+  const findDom = (vals) => {
+    const counts = new Map();
+    for (const v of vals) counts.set(v, (counts.get(v) || 0) + 1);
+    let dom = '';
+    let max = 0;
+    for (const [v, c] of counts.entries()) {
+      if (c > max) {
+        dom = v;
+        max = c;
+      }
+    }
+    return { dom, max };
+  };
+
+  for (let i = 0; i < lines.length; ) {
+    const m0 = lines[i].match(PS_AF_RE);
+    if (!m0) {
+      out.push(lines[i++]);
+      continue;
+    }
+    const parsed = [m0];
+    let j = i + 1;
+    while (j < lines.length) {
+      const mj = lines[j].match(PS_AF_RE);
+      if (!mj) break;
+      parsed.push(mj);
+      j++;
+    }
+    if (parsed.length >= 6) {
+      const users = findDom(parsed.map((p) => p[1]));
+      const stimes = findDom(parsed.map((p) => p[5]));
+      const ttys = findDom(parsed.map((p) => p[6]));
+      const cpus = findDom(parsed.map((p) => p[7]));
+      const half = parsed.length / 2;
+      const domUser = users.max > half ? users.dom : '';
+      const domStime = stimes.max > half ? stimes.dom : '';
+      const domTty = ttys.max > half ? ttys.dom : '';
+      const domCpu = cpus.max > half ? cpus.dom : '';
+
+      if ((domUser && users.max >= 6) || (domTty && ttys.max >= 6)) {
+        const hdrParts = [];
+        if (domUser) hdrParts.push(`user=${domUser}`);
+        if (domTty) hdrParts.push(`tty=${domTty}`);
+        if (domStime) hdrParts.push(`stime=${domStime}`);
+        if (domCpu) hdrParts.push(`cpu=${domCpu}`);
+        const hdr = `[ps: ${hdrParts.join(' ')}]`;
+        const blockLines = [hdr];
+        let rawLen = 0;
+        let newLen = hdr.length + 1;
+        for (const p of parsed) {
+          rawLen += p[0].length + 1;
+          const [, user, pid, ppid, c, stime, tty, cpu, cmd] = p;
+          const toks = [`${pid}/${ppid}`];
+          if (!domUser || user !== domUser) toks.push(user);
+          if (c !== '0') toks.push(`c=${c}`);
+          if (!domStime || stime !== domStime) toks.push(stime);
+          if (!domTty || tty !== domTty) toks.push(tty);
+          if (!domCpu || cpu !== domCpu) toks.push(cpu);
+          toks.push(cmd);
+          const row = toks.join(' ');
+          newLen += row.length + 1;
+          blockLines.push(row);
+        }
+        if (rawLen - newLen >= 80) {
+          rules.add('ps-collapse');
+          folded = true;
+          out.push(...blockLines);
+          i = j;
+          continue;
+        }
+      }
+    }
+    for (const p of parsed) out.push(p[0]);
+    i = j;
+  }
+
+  return { lines: folded ? out : lines, folded };
 }

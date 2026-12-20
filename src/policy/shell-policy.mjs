@@ -20,7 +20,9 @@ export function stripLeadingEnv(cmd) {
   for (let i = 0; i < 6; i++) {
     const next = cur
       .replace(/^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/, '')
-      .replace(/^export\s+[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|\S+)\s*(?:&&|;)\s*/, '')
+      .replace(/^unset\s+(?:-[fv]\s+)?[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)*\s*(?:&&|;)\s*/, '')
+      .replace(/^env\s+(?:(?:-u\s+\S+|-i|-0|--unset=\S+|[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|\S+))\s+)+/, '')
+      .replace(/^export\s+(?:[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|\S+)\s*)+(?:&&|;)\s*/, '')
       .replace(/^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|\S+)\s*(?:&&|;|\s+)/, '')
       .replace(/^time\s+/, '');
     if (next === cur) break;

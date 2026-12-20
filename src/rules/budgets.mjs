@@ -407,3 +407,112 @@ export function foldMiddleToBudget(effLines, rules, { maxLines = 220, maxChars =
     ...effLines.slice(effLines.length - tailCount)
   ];
 }
+
+/**
+ * SMART: Compacts oversized unified diffs (`git log -p`, `git diff`) to `maxChars`
+ * by emitting a per-file +/- stat summary, preamble, and sequential diff lines up to budget
+ * (stopping on clean line boundaries), instead of letting the host blindly truncate mid-output.
+ */
+export function foldDiffToBudget(lines, rules, { maxChars = 9200, recallNote = '' } = {}) {
+  if (!lines || lines.length < 10) return null;
+  if (lines[0]?.startsWith('[diff-budget:')) return null;
+  let rawChars = 0;
+  for (const l of lines) rawChars += l.length + 1;
+  if (rawChars <= maxChars) return null;
+
+  const sections = [];
+  let preamble = [];
+  let cur = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    const isDiffGit = l.startsWith('diff --git ');
+    const isStandaloneMinus =
+      !isDiffGit &&
+      l.startsWith('--- ') &&
+      (i === 0 || !cur || cur.hasHunk);
+    if (isDiffGit || (isStandaloneMinus && (!cur || !cur.startedByDiffGit || cur.hasHunk))) {
+      let file = '';
+      if (isDiffGit) {
+        const m = l.match(/^diff --git a\/(.+?) b\/(.+)$/);
+        file = m ? m[2] : l.slice(11).trim();
+      } else {
+        file = l.slice(4).replace(/^[ab]\//, '').trim();
+      }
+      cur = { file, startedByDiffGit: isDiffGit, hasHunk: false, add: 0, del: 0, lines: [l] };
+      sections.push(cur);
+      continue;
+    }
+    if (!cur) {
+      preamble.push(l);
+      continue;
+    }
+    if (l.startsWith('@@ ')) cur.hasHunk = true;
+    else if (cur.hasHunk && l.startsWith('+') && !l.startsWith('+++ ')) cur.add++;
+    else if (cur.hasHunk && l.startsWith('-') && !l.startsWith('--- ')) cur.del++;
+    if (l.startsWith('+++ ') && cur.file === '/dev/null') {
+      cur.file = l.slice(4).replace(/^[ab]\//, '').trim();
+    }
+    cur.lines.push(l);
+  }
+
+  if (!sections.length) return null;
+
+  const totalAdd = sections.reduce((s, x) => s + x.add, 0);
+  const totalDel = sections.reduce((s, x) => s + x.del, 0);
+  const recallSuffix = recallNote ? ` — ${recallNote}` : '';
+  const out = [`[diff-budget: ${sections.length} file(s), +${totalAdd}/-${totalDel}${recallSuffix}]`];
+
+  const maxStats = 16;
+  for (const sec of sections.slice(0, maxStats)) {
+    out.push(`  ${sec.file} (+${sec.add}/-${sec.del})`);
+  }
+  if (sections.length > maxStats) {
+    out.push(`  ... (+${sections.length - maxStats} more files)`);
+  }
+
+  const keptPreamble = preamble.slice(0, 18);
+  if (keptPreamble.length) {
+    out.push(...keptPreamble);
+    if (preamble.length > keptPreamble.length) {
+      out.push(`  ... (${preamble.length - keptPreamble.length} preamble lines omitted)`);
+    }
+  }
+
+  let curChars = out.reduce((s, l) => s + l.length + 1, 0);
+  const budget = Math.max(400, maxChars - 160);
+  let totalDiffLines = 0;
+  let keptDiffLines = 0;
+  let touchedFiles = 0;
+  let stopped = false;
+
+  for (const sec of sections) {
+    totalDiffLines += sec.lines.length;
+    if (stopped) continue;
+    let fileStarted = false;
+    for (const l of sec.lines) {
+      if (curChars + l.length + 1 > budget) {
+        stopped = true;
+        break;
+      }
+      if (!fileStarted) {
+        fileStarted = true;
+        touchedFiles++;
+      }
+      out.push(l);
+      curChars += l.length + 1;
+      keptDiffLines++;
+    }
+  }
+
+  const omittedLines = totalDiffLines - keptDiffLines;
+  const remainingFiles = Math.max(0, sections.length - touchedFiles);
+  if (omittedLines > 0) {
+    out.push(`  ... (${omittedLines} diff lines across ${remainingFiles} remaining file(s) omitted${recallSuffix})`);
+  }
+
+  const finalChars = out.reduce((s, l) => s + l.length + 1, 0);
+  if (finalChars >= rawChars) return null;
+  rules.add('diff-budget');
+  return out;
+}

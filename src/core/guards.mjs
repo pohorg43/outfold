@@ -23,7 +23,7 @@ export function extractDiffHunks(text) {
   return hunks.join('\n');
 }
 
-export function enforcePostGuards(rawText, candidateText, { isDiff = false, mustStayValidJson = false, hadRules = false } = {}) {
+export function enforcePostGuards(rawText, candidateText, { isDiff = false, mustStayValidJson = false, hadRules = false, allowDiffBudget = false } = {}) {
   if (!hadRules || candidateText === rawText) {
     return { ok: false, text: rawText, reason: 'unchanged' };
   }
@@ -39,8 +39,8 @@ export function enforcePostGuards(rawText, candidateText, { isDiff = false, must
       return { ok: false, text: rawText, reason: 'json-broken' };
     }
   }
-  // Unified diff hunks must remain byte-identical
-  if (isDiff) {
+  // Unified diff hunks must remain byte-identical (unless diff-budget explicitly folded an oversized diff)
+  if (isDiff && !allowDiffBudget) {
     const rawHunks = extractDiffHunks(rawText);
     if (rawHunks && extractDiffHunks(candidateText) !== rawHunks) {
       return { ok: false, text: rawText, reason: 'diff-hunk-mutated' };

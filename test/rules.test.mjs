@@ -7,9 +7,9 @@ import { normalizeConfig } from '../src/config/schema.mjs';
 test('Rule modules, category gating, and ReDoS performance guard', async (t) => {
   const mk = (patch = {}) => createEngine(normalizeConfig({ rawCache: { enabled: false }, ...patch }), { homeDir: '/home/dev' });
 
-  await t.test('registry exposes 8 categories and 64 default + 1 opt-in rules', () => {
+  await t.test('registry exposes 8 categories and 67 default + 1 opt-in rules', () => {
     assert.equal(CATEGORIES.length, 8);
-    assert.equal(DEFAULT_RULE_COUNT, 64);
+    assert.equal(DEFAULT_RULE_COUNT, 67);
     assert.equal(OPT_IN_RULES.length, 1);
     assert.equal(OPT_IN_RULES[0].id, 'hidden-unicode');
   });
@@ -411,5 +411,93 @@ test('Rule modules, category gating, and ReDoS performance guard', async (t) => 
     assert.ok(!rDual.text.includes('[= same as'), `dangling same-as ref in:\n${rDual.text}`);
     assert.ok(rDual.text.includes('Unresolved reference: boom'));
     assert.equal(mk({ mode: 'smart' }).process(rDual.text, { allowRefold: true }).text, rDual.text);
+  });
+
+  await t.test('v1.1 vectors: search-compact, path-prefix dedup+$P/, smart col-padding, ps-self-wrapper+ps-collapse, diff-hdr+diff-budget, line-num dividers', () => {
+    // 1. search-compact trims long regex echo, match indent, hoists duplicate imports, merges identical hits, and skips read_file
+    const searchOut = [
+      '## Query 1 [regex] HardwareBentoTile|diag_af_|AudioFlinger|AudioEffects|routeLabel|outputRoute|motionScheme (in app/src/main/java/com/nlsound/app)',
+      'app/src/main/java/com/nlsound/app/ui/screens/DiagnosticsScreen.kt',
+      '  24:                         import com.nlsound.core.audio.AudioPipelineSnapshot',
+      '  312:                         HardwareBentoTile(',
+      '  317:                         HardwareBentoTile(',
+      '  330:                         HardwareBentoTile(',
+      'app/src/main/java/com/nlsound/app/ui/screens/OverviewScreen.kt',
+      '  63:                         import com.nlsound.core.audio.AudioPipelineSnapshot'
+    ].join('\n') + '\n';
+    const rSearch = mk({ mode: 'smart' }).process(searchOut, { cmd: 'mcp_agy-fast_fast_batch_search' });
+    assert.ok(rSearch.rules.includes('search-compact'), `rules: ${rSearch.rules}`);
+    assert.ok(rSearch.text.includes('… (in app/src/main/java/com/nlsound/app)'));
+    assert.ok(rSearch.text.includes('312,317,330: HardwareBentoTile('));
+    assert.ok(rSearch.text.includes('[import com.nlsound.core.audio.AudioPipelineSnapshot -> DiagnosticsScreen.kt:24, OverviewScreen.kt:63]'));
+    assert.ok(!rSearch.text.includes('OverviewScreen.kt\n'));
+    assert.equal(mk({ mode: 'smart' }).process(rSearch.text, { cmd: 'mcp_agy-fast_fast_batch_search', allowRefold: true }).text, rSearch.text);
+
+    // Must NOT touch read_file output
+    const readFileOut = 'Showing lines 1-5 of 200\n## Query 1 [text] foo\na.kt\n  1:     bar()\n  2:     bar()\n';
+    assert.ok(!mk({ mode: 'smart' }).process(readFileOut, { cmd: 'read_file' }).rules.includes('search-compact'));
+
+    // 2. path-prefix ignores `.../` ellipsis and extracts 2nd-level `$P2 = $P/...` with no duplicates
+    const gitStat = [
+      ' .../com/nlsound/app/ui/screens/A.kt | 2 +-',
+      ' .../com/nlsound/app/ui/screens/B.kt | 2 +-',
+      ' .../com/nlsound/app/ui/screens/C.kt | 2 +-',
+      ' .../com/nlsound/app/ui/screens/D.kt | 2 +-',
+      ' app/src/main/java/com/nlsound/app/ui/screens/E.kt | 1 +',
+      ' app/src/main/java/com/nlsound/app/ui/screens/F.kt | 1 +',
+      ' app/src/main/java/com/nlsound/app/ui/screens/G.kt | 1 +',
+      ' app/src/main/java/com/nlsound/app/ui/screens/H.kt | 1 +',
+      ' app/src/main/java/com/nlsound/app/ui/components/expressive/One.kt | 1 +',
+      ' app/src/main/java/com/nlsound/app/ui/components/expressive/Two.kt | 1 +',
+      ' app/src/main/java/com/nlsound/app/ui/components/expressive/Three.kt | 1 +',
+      ' app/src/main/java/com/nlsound/app/ui/components/expressive/Four.kt | 1 +'
+    ].join('\n') + '\n';
+    const rPath = mk({ mode: 'lossless' }).process(gitStat);
+    assert.ok(!rPath.text.includes('= .../'), `ellipsis indexed in:\n${rPath.text}`);
+    assert.ok(rPath.text.includes('$P = app/src/main/java/com/nlsound/app/ui'), `missing $P in:\n${rPath.text}`);
+    assert.ok(!rPath.text.includes('$P2 = $P3'), `duplicate prefix alias in:\n${rPath.text}`);
+
+    // 3. smart col-padding collapses 3+ spaces to 1 space (lossless keeps 2)
+    const padLine = 'root    146    2    0    Dec19    ?    00:00:03    [halt_drain_rqs]\n';
+    assert.ok(mk({ mode: 'lossless' }).process(padLine).text.includes('root  146'));
+    assert.ok(mk({ mode: 'smart' }).process(padLine).text.includes('root 146'));
+
+    // 4. ps-self-wrapper matches outfold.mjs _exec-job & ps-collapse hoists dominant columns without header
+    const psOut = [
+      'root 100 1 0 Dec19 ? 00:00:00 node /home/u/.outfold/runtime/bin/outfold.mjs _exec-job /tmp/j-1.json',
+      ...Array.from({ length: 8 }, (_, i) => `root ${580 + i} 2 0 Dec19 ? 00:00:00 [irq/${290 + i}-qcom,adsp-${i}]`)
+    ].join('\n') + '\n';
+    const rPs = mk({ mode: 'smart' }).process(psOut);
+    assert.ok(rPs.rules.includes('ps-self-wrapper'));
+    assert.ok(rPs.rules.includes('ps-collapse'));
+    assert.ok(!rPs.text.includes('_exec-job'));
+    assert.ok(rPs.text.includes('[ps: user=root tty=? stime=Dec19 cpu=00:00:00]'));
+    assert.equal(mk({ mode: 'smart' }).process(rPs.text, { allowRefold: true }).text, rPs.text);
+
+    // 5. diff-hdr hoists $P on non-hunk headers only; diff-budget compacts oversized diff cleanly
+    const bigDiff = [
+      'commit cc4e02439c40aa4fdfa03cb8f3c4e72815e64025',
+      'Author: dev <dev@example.com>',
+      '',
+      ...Array.from({ length: 10 }, (_, i) => [
+        `diff --git a/app/src/main/java/com/nlsound/app/ui/screens/Screen${i}.kt b/app/src/main/java/com/nlsound/app/ui/screens/Screen${i}.kt`,
+        `--- a/app/src/main/java/com/nlsound/app/ui/screens/Screen${i}.kt`,
+        `+++ b/app/src/main/java/com/nlsound/app/ui/screens/Screen${i}.kt`,
+        `@@ -1,4 +1,4 @@`,
+        `-val old${i} = "${'x'.repeat(80)}"`,
+        `+val new${i} = "${'y'.repeat(80)}"`
+      ].join('\n'))
+    ].join('\n') + '\n';
+    const rDiff = mk({ mode: 'smart', budgets: { maxChars: 1400, maxLines: 220 } }).process(bigDiff);
+    assert.ok(rDiff.rules.includes('diff-hdr'));
+    assert.ok(rDiff.rules.includes('diff-budget'));
+    assert.ok(rDiff.text.startsWith('[diff-budget: 10 file(s), +10/-10'));
+    assert.equal(mk({ mode: 'smart', budgets: { maxChars: 1400, maxLines: 220 } }).process(rDiff.text, { allowRefold: true }).text, rDiff.text);
+
+    // 6. line-number + pipe divider folding (`526:            |______...`)
+    const divLine = `526:            |${'_'.repeat(80)}\n`;
+    const rDiv = mk({ mode: 'lossless' }).process(divLine);
+    assert.ok(rDiv.rules.includes('dividers'));
+    assert.equal(rDiv.text, '526:            |________\n');
   });
 });

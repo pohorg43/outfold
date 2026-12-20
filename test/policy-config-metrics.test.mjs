@@ -113,6 +113,10 @@ test('Config precedence, Tool/MCP policy, Shell policy, RTK attribution, and Tok
     }
     assert.equal(describeCommandBucket('set -e\ncd ~/outfold && chmod +x bin/outfold.mjs && npm test && node bench.mjs'), 'npm test + node');
     assert.equal(describeCommandBucket('SCR=/tmp/1a8e9b9c-ca79-464b-8cf8\necho "=== HDR ===" && sed -n 1,50p a.kt'), 'sed');
+    assert.equal(describeCommandBucket("env -u LD_PRELOAD su -c 'ps -Af | grep audio'"), 'su ps');
+    assert.equal(describeCommandBucket('export JAVA_HOME=/jdk && ./gradlew assembleDebug'), 'gradlew');
+    assert.equal(describeCommandBucket('git -C /repo log -n 1 -p -S foo'), 'git log');
+    assert.equal(describeCommandBucket('gh pr merge 10 --merge'), 'gh pr');
     assert.equal(describeCommandBucket('query text', 'websearch'), 'websearch');
   });
 
@@ -128,6 +132,7 @@ test('Config precedence, Tool/MCP policy, Shell policy, RTK attribution, and Tok
     // Commands outfold must own directly (RTK drops signal or expands)
     for (const bypass of [
       'find . -name "*.js"',
+      'git -C /repo log -n 1 -p -S foo',
       'grep -rn "foo" src/',
       'rg -n "foo" src/',
       'cat src/index.mjs',
@@ -159,6 +164,7 @@ test('Config precedence, Tool/MCP policy, Shell policy, RTK attribution, and Tok
           '#!/bin/sh\nif [ "$1" = "rewrite" ] && [ "$2" = "--" ]; then\n  case "$3" in\n    "git status") echo "rtk git status"; exit 3 ;;\n    "git log") echo "rtk git log"; exit 0 ;;\n    *) exit 1 ;;\n  esac\nfi\nexit 1\n',
           { mode: 0o755 }
         );
+        assert.equal(shouldDelegateToRtk('git -C /repo status -sb'), true);
         assert.equal(tryRtkRewrite('git status', fakeRtk), 'rtk git status');
         assert.equal(tryRtkRewrite('git log', fakeRtk), 'rtk git log');
         assert.equal(tryRtkRewrite('docker ps', fakeRtk), null);

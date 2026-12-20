@@ -100,6 +100,22 @@ const RATCHET_CASES = [
       ...Array.from({ length: 32 }, (_, i) => `${((i + 1) * 16).toString(16).padStart(8, '0')}: 0000 0000 0000 0000 0000 0000 0000 0000  ................`),
       '00000210: cafe babe 0001 0002 0003 0004 0005 0006  ................'
     ].join('\n') + '\n'
+  },
+  {
+    name: 'fast_batch_search repeated Compose hits & imports',
+    minPct: 28,
+    expectedRule: 'search-compact',
+    input: [
+      '## Query 1 [regex] HardwareBentoTile|diag_af_|AudioFlinger|AudioEffects|routeLabel|outputRoute|motionScheme (in app/src/main/java/com/nlsound/app)',
+      ...Array.from({ length: 6 }, (_, i) => [
+        `app/src/main/java/com/nlsound/app/ui/screens/Screen${i}.kt`,
+        `  12:                         import com.nlsound.core.audio.AudioPipelineSnapshot`,
+        `  312:                         HardwareBentoTile(`,
+        `  317:                         HardwareBentoTile(`,
+        `  330:                         HardwareBentoTile(`,
+        `  336:                         HardwareBentoTile(`
+      ].join('\n'))
+    ].join('\n') + '\n'
   }
 ];
 
