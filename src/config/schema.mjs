@@ -30,7 +30,8 @@ export const DEFAULT_CONFIG = Object.freeze({
     agy: { budgets: { maxChars: 9200, maxLines: 220 }, windowsShell: 'auto' },
     opencode: { budgets: { maxChars: 24000, maxLines: 400 } },
     pi: { budgets: { maxChars: 24000, maxLines: 400 } },
-    claude: { budgets: { maxChars: 16000, maxLines: 300 } }
+    claude: { budgets: { maxChars: 16000, maxLines: 300 } },
+    dsh: { budgets: { maxChars: 24000, maxLines: 400 } }
   }
 });
 

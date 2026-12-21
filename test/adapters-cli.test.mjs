@@ -27,12 +27,19 @@ test('Thin adapters (agy, opencode, pi, claude) lifecycle and scriptable CLI com
     OPENCODE_CONFIG_DIR: path.join(fakeHome, '.config', 'opencode'),
     PI_CODING_AGENT_DIR: path.join(fakeHome, '.pi', 'agent'),
     CLAUDE_CONFIG_DIR: path.join(fakeHome, '.claude'),
+    DSH_HOME: path.join(fakeHome, '.dsh'),
     RTK_BIN: ''
   };
   fs.mkdirSync(path.join(fakeHome, '.gemini'), { recursive: true });
   fs.mkdirSync(env.OPENCODE_CONFIG_DIR, { recursive: true });
   fs.mkdirSync(env.PI_CODING_AGENT_DIR, { recursive: true });
   fs.mkdirSync(env.CLAUDE_CONFIG_DIR, { recursive: true });
+  fs.mkdirSync(env.DSH_HOME, { recursive: true });
+  fs.writeFileSync(
+    path.join(env.DSH_HOME, 'cordis.patch.yml'),
+    "- insert:\n    - id: custom-plugin\n      name: '@example/custom'\n",
+    'utf8'
+  );
   // Pre-seed Claude settings with a foreign hook to verify non-destructive merge
   fs.writeFileSync(
     path.join(env.CLAUDE_CONFIG_DIR, 'settings.json'),
@@ -46,7 +53,7 @@ test('Thin adapters (agy, opencode, pi, claude) lifecycle and scriptable CLI com
       assert.equal(fs.existsSync(dry.runtimeDir), false);
 
       const res = cmdInit({ yes: true, env });
-      assert.deepEqual(res.hosts.sort(), ['agy', 'claude', 'opencode', 'pi']);
+      assert.deepEqual(res.hosts.sort(), ['agy', 'claude', 'dsh', 'opencode', 'pi']);
       assert.equal(fs.existsSync(path.join(res.runtimeDir, 'src', 'core', 'engine.mjs')), true);
 
       const doc = cmdDoctor(env);
@@ -105,6 +112,53 @@ test('Thin adapters (agy, opencode, pi, claude) lifecycle and scriptable CLI com
 
         const rRead = await handler({ toolName: 'read', content: [{ type: 'text', text: 'a\n\n\nb\n' + 'x'.repeat(40) }], isError: false });
         assert.equal(rRead, undefined);
+      } finally {
+        if (prevEnv.OUTFOLD_HOME === undefined) delete process.env.OUTFOLD_HOME; else process.env.OUTFOLD_HOME = prevEnv.OUTFOLD_HOME;
+        if (prevEnv.OUTFOLD_CONFIG_DIR === undefined) delete process.env.OUTFOLD_CONFIG_DIR; else process.env.OUTFOLD_CONFIG_DIR = prevEnv.OUTFOLD_CONFIG_DIR;
+      }
+    });
+
+    await t.test('DeepSeek Harness delegate filters bash via tools/post-execute, protects read/str_replace_editor/PTC/value, and preserves user cordis.patch.yml', async () => {
+      const dsh = detectAllHosts(env).find((h) => h.adapter.id === 'dsh').state;
+      assert.equal(dsh.installed, true);
+      const patchRaw = fs.readFileSync(dsh.patchFile, 'utf8');
+      assert.ok(patchRaw.includes('id: custom-plugin'), patchRaw);
+      assert.ok(patchRaw.includes('id: outfold'), patchRaw);
+
+      const prevEnv = { OUTFOLD_HOME: process.env.OUTFOLD_HOME, OUTFOLD_CONFIG_DIR: process.env.OUTFOLD_CONFIG_DIR };
+      process.env.OUTFOLD_HOME = env.OUTFOLD_HOME;
+      process.env.OUTFOLD_CONFIG_DIR = env.OUTFOLD_CONFIG_DIR;
+      try {
+        const mod = await import(`${pathToFileURL(dsh.pluginFile).href}?t=${Date.now()}`);
+        assert.equal(mod.name, 'outfold');
+        assert.deepEqual(mod.inject, ['tools']);
+        let postFn;
+        mod.apply({ on: (ev, fn) => { if (ev === 'tools/post-execute') postFn = fn; } });
+        assert.equal(typeof postFn, 'function');
+
+        const ctxMsg = [{ role: 'user', content: [] }];
+        const bashRes = { content: [{ type: 'text', text: 'dup_dsh_line_payload_12345\n'.repeat(10) }], isError: false };
+        const d1 = await postFn(
+          { name: 'bash', arguments: { command: 'ls' } },
+          bashRes,
+          async () => ({ kind: 'accept', content: bashRes.content, additionalContexts: ctxMsg })
+        );
+        assert.equal(d1.kind, 'accept');
+        assert.ok(d1.content[0].text.includes('×9 more identical lines'));
+        assert.equal(d1.additionalContexts, ctxMsg);
+
+        for (const protectedTool of ['read', 'str_replace_editor']) {
+          const orig = { kind: 'accept', content: [{ type: 'text', text: 'dup_protected_line_12345\n'.repeat(10) }] };
+          const dProt = await postFn({ name: protectedTool, arguments: {} }, { content: orig.content, isError: false }, async () => orig);
+          assert.equal(dProt, orig);
+        }
+
+        const valDec = { kind: 'accept', value: { ok: true } };
+        assert.equal(await postFn({ name: 'bash', arguments: {} }, { content: bashRes.content, isError: false }, async () => valDec), valDec);
+        const ptcDec = { kind: 'accept', content: bashRes.content };
+        assert.equal(await postFn({ name: 'bash', parent: {}, arguments: {} }, { content: bashRes.content, isError: false }, async () => ptcDec), ptcDec);
+        const errDec = { kind: 'accept', content: bashRes.content };
+        assert.equal(await postFn({ name: 'bash', arguments: {} }, { content: bashRes.content, isError: true }, async () => errDec), errDec);
       } finally {
         if (prevEnv.OUTFOLD_HOME === undefined) delete process.env.OUTFOLD_HOME; else process.env.OUTFOLD_HOME = prevEnv.OUTFOLD_HOME;
         if (prevEnv.OUTFOLD_CONFIG_DIR === undefined) delete process.env.OUTFOLD_CONFIG_DIR; else process.env.OUTFOLD_CONFIG_DIR = prevEnv.OUTFOLD_CONFIG_DIR;
@@ -232,6 +286,9 @@ test('Thin adapters (agy, opencode, pi, claude) lifecycle and scriptable CLI com
       const settingsAfter = JSON.parse(fs.readFileSync(path.join(env.CLAUDE_CONFIG_DIR, 'settings.json'), 'utf8'));
       assert.equal(settingsAfter.hooks.PreToolUse.length, 1);
       assert.equal(settingsAfter.hooks.PreToolUse[0].matcher, 'Write');
+      const dshPatchAfter = fs.readFileSync(path.join(env.DSH_HOME, 'cordis.patch.yml'), 'utf8');
+      assert.ok(dshPatchAfter.includes('id: custom-plugin'));
+      assert.ok(!dshPatchAfter.includes('id: outfold'));
     });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

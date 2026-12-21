@@ -11,7 +11,7 @@ const BUILTIN_FILTERABLE = new Set([
 ]);
 
 const IMMUTABLE_FILE_IO_RE =
-  /(?:^|[_.:/-])(?:read|read_file|read_multiple_files|read_text_file|read_slices|view_file|get_file|edit|edit_file|multi_edit|write|write_file|create_file|replace_file|apply_edits|apply_patch|patch|patch_file|modify_file|get_symbol|find_symbol|read_symbol|replace_symbol_body|insert_after_symbol|insert_before_symbol|rename_symbol|get_code|read_code|get_source|get_definition|find_definition|get_file_outline|quick_outline|pack_codebase|output_slice|ctx_search|ctx_fetch_and_index|ctx_batch_execute)(?:$|[_.:/-])/i;
+  /(?:^|[_.:/-])(?:read|read_file|read_image|read_multiple_files|read_text_file|read_slices|view_file|get_file|edit|edit_file|multi_edit|write|write_file|create_file|replace_file|apply_edits|apply_patch|patch|patch_file|modify_file|str_replace_editor|get_symbol|find_symbol|read_symbol|replace_symbol_body|insert_after_symbol|insert_before_symbol|rename_symbol|get_code|read_code|get_source|get_definition|find_definition|get_file_outline|quick_outline|pack_codebase|output_slice|ctx_search|ctx_fetch_and_index|ctx_batch_execute)(?:$|[_.:/-])/i;
 
 const EXPLICIT_MCP_RE = /^(?:call_mcp_tool|mcp_.+|[a-z0-9-]+__[a-z0-9_-]+)$/i;
 
