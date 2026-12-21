@@ -182,7 +182,7 @@ test('Thin adapters (agy, opencode, pi, claude) lifecycle and scriptable CLI com
           env
         });
         const wrappedCmd2 = JSON.parse(hookRes2.stdout).overwrite.CommandLine;
-        const cmdRun = spawnSync(env.COMSPEC || 'cmd.exe', ['/d', '/s', '/c', wrappedCmd2], { encoding: 'utf8', env });
+        const cmdRun = spawnSync(env.COMSPEC || 'cmd.exe', ['/d', '/s', '/c', `"${wrappedCmd2}"`], { encoding: 'utf8', env, windowsVerbatimArguments: true });
         assert.equal(cmdRun.status, 0, cmdRun.stderr);
         assert.ok(cmdRun.stdout.includes('×5 more identical lines'), cmdRun.stdout);
       } else {

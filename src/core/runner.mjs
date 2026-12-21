@@ -44,7 +44,7 @@ function detectWindowsShell(cmd, pref = 'auto', host = 'cli', env = process.env)
     );
     if (bashBin) return { bin: bashBin, args: ['-c', cmd] };
   }
-  if (pref === 'cmd') return { bin: env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', cmd] };
+  if (pref === 'cmd') return { bin: env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', `"${cmd}"`], verbatim: true };
   const pwshBin = findExecutable(['pwsh'], [], env);
   const psBin = pwshBin || 'powershell.exe';
   if (pref === 'powershell') return { bin: psBin, args: buildPowerShellArgs(cmd) };
@@ -56,7 +56,7 @@ function detectWindowsShell(cmd, pref = 'auto', host = 'cli', env = process.env)
     /(?:&&|\|\|)/.test(cmd) &&
     !/\b(?:Set-Location|Get-|Select-|Where-|ForEach-|Out-|Write-|Remove-Item|New-Item|Test-Path|ConvertFrom-|ConvertTo-)\b|\$env:|\$_|\$\(/i.test(cmd);
   return isCmdOnly || needsCmdForChain
-    ? { bin: env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', cmd] }
+    ? { bin: env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', `"${cmd}"`], verbatim: true }
     : { bin: psBin, args: buildPowerShellArgs(cmd) };
 }
 
@@ -128,6 +128,7 @@ export function execFilteredCommand(cmd, { host = 'cli', originalCmd = '', windo
     const child = spawn(spec.bin, spec.args, {
       stdio: ['inherit', 'pipe', 'pipe'],
       windowsHide: true,
+      windowsVerbatimArguments: Boolean(spec.verbatim),
       env
     });
 
