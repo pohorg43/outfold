@@ -72,15 +72,18 @@ function isHomogeneousFlatArray(arr) {
 function formatArrayAsTable(arr, keys, label = 'JSON array') {
   let activeKeys = keys;
   let constNote = '';
-  // For wider tables (>=8 columns), hoist constant columns into the header losslessly
-  if (keys.length >= 8) {
+  // Hoist constant columns into the header losslessly:
+  // - wide tables (>=8 columns): any constant value <=80 chars
+  // - narrow tables (2-7 columns, >=6 rows): any constant value <=120 chars
+  if (keys.length >= 8 || (arr.length >= 6 && keys.length >= 2)) {
     const constParts = [];
     const varying = [];
     for (const k of keys) {
       const first = arr[0][k];
       if (first !== undefined && arr.every((item) => item[k] === first)) {
         const valStr = first === null ? 'null' : first === '' ? '""' : String(first);
-        if (valStr.length <= 60) {
+        const qualifies = keys.length >= 8 ? valStr.length <= 80 : valStr.length <= 120;
+        if (qualifies) {
           constParts.push(`${k}=${valStr}`);
           continue;
         }
@@ -107,9 +110,176 @@ function formatArrayAsTable(arr, keys, label = 'JSON array') {
   return `${header}\n${rows.join('\n')}`;
 }
 
+function formatUnifiedObjectArray(arr, label, { baselineLen = 0, minRows = 6 } = {}) {
+  if (!Array.isArray(arr) || arr.length < minRows) return null;
+  const objIdxs = [];
+  for (let i = 0; i < arr.length; i++) {
+    const item = arr[i];
+    if (item && typeof item === 'object' && !Array.isArray(item)) objIdxs.push(i);
+  }
+  const minObj = Math.max(minRows, Math.ceil(arr.length * 0.5));
+  if (objIdxs.length < minObj) return null;
+
+  const keyOrder = [];
+  const keyCounts = new Map();
+  for (const idx of objIdxs) {
+    for (const k of Object.keys(arr[idx])) {
+      if (!keyCounts.has(k)) {
+        keyOrder.push(k);
+        if (keyOrder.length > 64) return null;
+      }
+      keyCounts.set(k, (keyCounts.get(k) || 0) + 1);
+    }
+  }
+  if (keyOrder.length < 2) return null;
+
+  const emptyCols = [];
+  const constParts = [];
+  const coreKeys = [];
+  const sparseKeys = [];
+  const coreThreshold = Math.ceil(objIdxs.length * 0.5);
+
+  for (const k of keyOrder) {
+    let allEmpty = true;
+    let firstPrim;
+    let allSamePrim = true;
+    for (let r = 0; r < objIdxs.length; r++) {
+      const v = arr[objIdxs[r]][k];
+      const isEmpty = v === null || v === undefined || v === '' || (Array.isArray(v) && v.length === 0);
+      if (!isEmpty) allEmpty = false;
+      const isPrim = v === null || (typeof v !== 'object' && v !== undefined);
+      if (r === 0) {
+        if (isPrim) firstPrim = v;
+        else allSamePrim = false;
+      } else if (allSamePrim) {
+        if (!isPrim || v !== firstPrim) allSamePrim = false;
+      }
+    }
+    if (allEmpty) {
+      emptyCols.push(k);
+      continue;
+    }
+    if (allSamePrim && firstPrim !== undefined && keyCounts.get(k) === objIdxs.length) {
+      const valStr = firstPrim === null ? 'null' : firstPrim === '' ? '""' : sanitizeTableCell(firstPrim, 120);
+      const qualifies = keyOrder.length >= 8 ? valStr.length <= 80 : valStr.length <= 120;
+      if (qualifies) {
+        constParts.push(`${k}=${valStr}`);
+        continue;
+      }
+    }
+    if ((keyCounts.get(k) || 0) >= coreThreshold) coreKeys.push(k);
+    else sparseKeys.push(k);
+  }
+
+  if (coreKeys.length === 0 && constParts.length > 0) {
+    const last = constParts.pop();
+    const eq = last.indexOf('=');
+    if (eq > 0) coreKeys.push(last.slice(0, eq));
+  }
+  if (coreKeys.length === 0) return null;
+  const sparseSet = new Set(sparseKeys);
+  const minCoreMatch = Math.ceil(coreKeys.length * 0.5);
+  const isTabular = new Array(arr.length).fill(false);
+  let tabularCount = 0;
+  for (let i = 0; i < arr.length; i++) {
+    const item = arr[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    let hits = 0;
+    for (const k of coreKeys) {
+      if (Object.prototype.hasOwnProperty.call(item, k)) hits++;
+    }
+    if (hits >= minCoreMatch) {
+      isTabular[i] = true;
+      tabularCount++;
+    }
+  }
+  if (tabularCount < minObj) return null;
+
+  const maxCellLen = coreKeys.length <= 8 ? 220 : 120;
+  const rows = [];
+  for (let i = 0; i < arr.length; i++) {
+    const item = arr[i];
+    if (!isTabular[i]) {
+      rows.push(JSON.stringify(item));
+      continue;
+    }
+    const cells = coreKeys.map((k) => {
+      const v = item[k];
+      if (v === null) return 'null';
+      if (v === undefined) return '';
+      if (typeof v === 'string' && v.length <= 400 && !v.includes('\n') && !v.includes('\t')) return v;
+      if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+      return summarizeNestedValue(v, maxCellLen, 0);
+    });
+    if (sparseSet.size > 0) {
+      const extraObj = {};
+      let hasExtra = false;
+      for (const sk of sparseKeys) {
+        if (!Object.prototype.hasOwnProperty.call(item, sk)) continue;
+        const ev = item[sk];
+        if (ev === null || ev === undefined || ev === '' || (Array.isArray(ev) && ev.length === 0)) continue;
+        extraObj[sk] = ev;
+        hasExtra = true;
+      }
+      if (hasExtra) {
+        const extraJson = JSON.stringify(extraObj);
+        cells.push(extraJson.length <= 260 ? `+${extraJson}` : `+${summarizeNestedValue(extraObj, 240, 0)}`);
+      }
+    }
+    rows.push(cells.join('\t'));
+  }
+
+  const rawCount = arr.length - tabularCount;
+  const notes = [];
+  if (constParts.length) {
+    notes.push(`const: ${constParts.slice(0, 8).join(', ')}${constParts.length > 8 ? ` (+${constParts.length - 8})` : ''}`);
+  }
+  if (emptyCols.length) {
+    notes.push(`empty: ${emptyCols.length <= 4 ? emptyCols.join(', ') : `${emptyCols.length} cols`}`);
+  }
+  const noteStr = notes.length ? ` | ${notes.join(' | ')}` : '';
+  const rowLabel = rawCount > 0 ? `${arr.length} rows (${tabularCount} tabular, ${rawCount} raw JSON)` : `${arr.length} rows`;
+  const out = `[${label} -> TSV: ${rowLabel}${noteStr}]\n${coreKeys.join('\t')}\n${rows.join('\n')}`;
+  return baselineLen > 0 && out.length >= baselineLen * 0.85 ? null : out;
+}
+
+function findNestedQualifyingArray(node, path = [], depth = 0) {
+  if (!node || typeof node !== 'object' || Array.isArray(node) || depth >= 3) return null;
+  let best = null;
+  for (const [k, v] of Object.entries(node)) {
+    const nextPath = [...path, k];
+    if (Array.isArray(v) && v.length >= 6) {
+      const flatKeys = isHomogeneousFlatArray(v);
+      const unified = flatKeys ? null : formatUnifiedObjectArray(v, `JSON.${nextPath.join('.')}`, { baselineLen: JSON.stringify(v).length, minRows: 6 });
+      if (flatKeys || unified) {
+        const score = v.length;
+        if (!best || score > best.score) {
+          best = { path: nextPath, arr: v, flatKeys, unified, score };
+        }
+        continue;
+      }
+    }
+    if (v && typeof v === 'object' && !Array.isArray(v) && depth + 1 < 3) {
+      const sub = findNestedQualifyingArray(v, nextPath, depth + 1);
+      if (sub && (!best || sub.score > best.score)) best = sub;
+    }
+  }
+  return best;
+}
+
+function cloneReplacingPath(node, targetPath, replacement, depth = 0) {
+  if (depth === targetPath.length) return replacement;
+  const key = targetPath[depth];
+  const out = {};
+  for (const [k, v] of Object.entries(node)) {
+    out[k] = k === key ? cloneReplacingPath(v, targetPath, replacement, depth + 1) : v;
+  }
+  return out;
+}
+
 /**
- * In `smart` mode, converts homogeneous flat JSON object arrays (>=6 rows) into compact TSV tables.
- * Supports both top-level `[...]` and wrapper objects `{ meta..., items: [...] }`.
+ * In `smart` mode, converts homogeneous or dominant-schema JSON object arrays (>=6 rows)
+ * into compact TSV tables. Supports top-level `[...]` and wrapper objects up to depth 3.
  */
 function tryFormatJsonAsTable(parsed, baselineLen) {
   const topKeys = isHomogeneousFlatArray(parsed);
@@ -118,6 +288,9 @@ function tryFormatJsonAsTable(parsed, baselineLen) {
     if (tbl.length < baselineLen * 0.85) return tbl;
     return null;
   }
+  const topUnified = formatUnifiedObjectArray(parsed, 'JSON array', { baselineLen, minRows: 6 });
+  if (topUnified) return topUnified;
+
   if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
     const entries = Object.entries(parsed);
     const arrayFields = entries.filter(([, v]) => isHomogeneousFlatArray(v));
@@ -131,6 +304,19 @@ function tryFormatJsonAsTable(parsed, baselineLen) {
       const metaStr = Object.keys(meta).length ? JSON.stringify(meta) + '\n' : '';
       const tbl = metaStr + formatArrayAsTable(arrVal, keys, `JSON.${arrKey}`);
       if (tbl.length < baselineLen * 0.85) return tbl;
+    }
+
+    const nested = findNestedQualifyingArray(parsed, [], 0);
+    if (nested) {
+      const label = `JSON.${nested.path.join('.')}`;
+      const tblBody = nested.flatKeys
+        ? formatArrayAsTable(nested.arr, nested.flatKeys, label)
+        : nested.unified;
+      if (tblBody) {
+        const metaStr = JSON.stringify(cloneReplacingPath(parsed, nested.path, '<TSV below>')) + '\n';
+        const out = metaStr + tblBody;
+        if (out.length < baselineLen * 0.85) return out;
+      }
     }
   }
   return null;
@@ -238,8 +424,8 @@ function formatRichArrayAsTable(arr, label = 'JSON array', opts = {}) {
       continue;
     }
     if (allSamePrim && firstPrim !== undefined) {
-      const valStr = firstPrim === null ? 'null' : firstPrim === '' ? '""' : sanitizeTableCell(firstPrim, 60);
-      if (valStr.length <= 60) {
+      const valStr = firstPrim === null ? 'null' : firstPrim === '' ? '""' : sanitizeTableCell(firstPrim, 120);
+      if (valStr.length <= 120) {
         constParts.push(`${k}=${valStr}`);
         continue;
       }
@@ -935,8 +1121,11 @@ export function foldNdjsonTables(lines, rules) {
         const flatKeys = isHomogeneousFlatArray(parsedRun) || isSemiHomogeneousFlatArray(parsedRun);
         if (flatKeys) {
           tbl = formatArrayAsTable(parsedRun, flatKeys, 'NDJSON');
-        } else if (isObjectRecordArray(parsedRun) && hasCoreKeys(parsedRun, 2)) {
-          tbl = formatRichArrayAsTable(parsedRun, 'NDJSON');
+        } else {
+          tbl = formatUnifiedObjectArray(parsedRun, 'NDJSON', { baselineLen: origLen, minRows: 8 });
+          if (!tbl && isObjectRecordArray(parsedRun) && hasCoreKeys(parsedRun, 2)) {
+            tbl = formatRichArrayAsTable(parsedRun, 'NDJSON');
+          }
         }
         if (tbl && tbl.length < origLen * 0.85) {
           rules.add('ndjson-table');

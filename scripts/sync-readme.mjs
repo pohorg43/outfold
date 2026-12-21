@@ -21,7 +21,7 @@ const END_MARKER = '<!-- outfold:categories:end -->';
 const OPT_IN_BY_CATEGORY = new Map();
 for (const r of OPT_IN_RULES) {
   const list = OPT_IN_BY_CATEGORY.get(r.category) || [];
-  list.push(r.id);
+  list.push(r);
   OPT_IN_BY_CATEGORY.set(r.category, list);
 }
 
@@ -41,15 +41,25 @@ function buildSection(lang) {
   const align = '| :-: | :--- | :-: | :-: | :--- |';
 
   const rows = CATEGORIES.map((cat, idx) => {
-    const optIds = OPT_IN_BY_CATEGORY.get(cat.id) || [];
-    const defaultCount = cat.rules.length - optIds.length;
-    const ruleLabel = optIds.length > 0 ? `${defaultCount}+${optIds.length}` : `${cat.rules.length}`;
+    const optRules = OPT_IN_BY_CATEGORY.get(cat.id) || [];
+    const defaultCount = cat.rules.length - optRules.length;
+    const ruleLabel = optRules.length > 0 ? `${defaultCount}+${optRules.length}` : `${cat.rules.length}`;
     const baseDesc = isRu ? cat.desc.ru : cat.desc.en;
-    const optNote = optIds.length
-      ? isRu
-        ? ` (+ опционально \`${optIds.join('`, `')}\`)`
-        : ` (+ opt-in \`${optIds.join('`, `')}\`)`
-      : '';
+    let optNote = '';
+    if (optRules.length) {
+      const stable = optRules.filter((r) => !r.experimental).map((r) => r.id);
+      const exp = optRules.filter((r) => r.experimental).map((r) => r.id);
+      const parts = [];
+      if (stable.length) parts.push(isRu ? `опционально \`${stable.join('`, `')}\`` : `opt-in \`${stable.join('`, `')}\``);
+      if (exp.length) {
+        parts.push(
+          isRu
+            ? `экспериментально \`${exp.join('`, `')}\``
+            : `opt-in experimental \`${exp.join('`, `')}\``
+        );
+      }
+      optNote = ` (+ ${parts.join(', ')})`;
+    }
     return `| ${idx + 1} | \`${cat.id}\` | ${ruleLabel} | ${formatTier(cat.tier)} | ${baseDesc}${optNote} |`;
   });
 

@@ -15,7 +15,7 @@ import { findExecutable } from '../adapters/runtime.mjs';
 import { createEngine, isBinaryBuffer } from './engine.mjs';
 import { classifyShellCommand } from '../policy/shell-policy.mjs';
 import { findRtkBin, tryRtkRewrite } from '../integrations/rtk.mjs';
-import { formatRecallLabel, recordStatDetached, saveRawOutput } from '../storage/index.mjs';
+import { formatRecallLabel, hashLine, loadRecentFingerprints, makeRecentNamespace, recordStatDetached, saveRawOutput, saveRecentFingerprints } from '../storage/index.mjs';
 
 const BIN_SCRIPT = fileURLToPath(new URL('../../bin/outfold.mjs', import.meta.url));
 const toWinPosix = (p) => String(p || '').replace(/\\/g, '/');
@@ -150,12 +150,20 @@ export function execFilteredCommand(cmd, { host = 'cli', originalCmd = '', windo
       }
 
       const rawText = rawBuf.toString('utf8');
+      const recentNs = makeRecentNamespace({
+        host,
+        sessionId: env.CODEX_THREAD_ID || env.CLAUDE_SESSION_ID || env.OUTFOLD_SESSION_ID || '',
+        cwd: process.cwd()
+      });
       const engine = createEngine(cfg, {
         homeDir: HOME,
         saveRaw: (text, rc) => saveRawOutput(text, rc, env),
-        formatRecallLabel
+        formatRecallLabel,
+        hashLine,
+        loadRecentFingerprints: (ns) => loadRecentFingerprints(ns, env),
+        saveRecentFingerprints: (ns, hashes) => saveRecentFingerprints(ns, hashes, env)
       });
-      const res = engine.process(rawText, { cmd: originalCmd || cmd });
+      const res = engine.process(rawText, { cmd: originalCmd || cmd, tool: 'shell', recentNs });
       process.stdout.write(res.text);
 
       recordStatDetached(

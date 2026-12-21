@@ -41,8 +41,59 @@ async function main() {
     process.exit(await execFilteredCommand(commandStr, { host: flagValue('--host') || 'cli' }));
   }
 
+  if (cmd === 'get') {
+    const fs = await import('node:fs');
+    const { loadConfig } = await import('../src/config/loader.mjs');
+    const { listRawCacheEntries, resolveRawCacheEntry, queryRawOutput } = await import('../src/storage/raw-cache.mjs');
+    const cfg = loadConfig({ host: flagValue('--host') || 'cli' });
+    if (args.includes('--list')) {
+      const entries = listRawCacheEntries(cfg.rawCache);
+      if (!entries.length) {
+        console.log('(raw cache empty)');
+        return;
+      }
+      for (const e of entries) {
+        const kb = (e.bytes / 1024).toFixed(1);
+        console.log(`${e.id}  ${kb.padStart(7)} KB  ${new Date(e.mtimeMs).toISOString()}  ${e.path}`);
+      }
+      return;
+    }
+    const queries = [];
+    let context = 2;
+    const positionals = [];
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i];
+      if ((a === '-q' || a === '--query') && i + 1 < args.length) {
+        queries.push(args[++i]);
+      } else if ((a === '-C' || a === '--context') && i + 1 < args.length) {
+        context = Number(args[++i]);
+      } else if (a === '--host' && i + 1 < args.length) {
+        i++;
+      } else if (!a.startsWith('-')) {
+        positionals.push(a);
+      }
+    }
+    const target = positionals[0] || '';
+    const range = positionals[1] || '';
+    if (!target) {
+      console.error('Usage: outfold get <id|path> [START:END] [-q <term> ...] [-C <n>] | --list');
+      process.exit(2);
+    }
+    const entry = resolveRawCacheEntry(target, cfg.rawCache);
+    if (!entry) {
+      console.error(`outfold get: cache entry not found or invalid ID: ${target}`);
+      process.exit(1);
+    }
+    const raw = fs.readFileSync(entry.path, 'utf8');
+    const res = queryRawOutput(raw, { range, queries, context });
+    process.stdout.write(res.text);
+    return;
+  }
+
   // Management & interactive paths
   const {
+    cmdConfigExport,
+    cmdConfigImport,
     cmdDoctor,
     cmdInit,
     cmdUninstall,
@@ -66,12 +117,40 @@ async function main() {
       '  outfold init [--yes] [--dry-run] [--host] [--no-rtk]  Install/update runtime, hosts & optional RTK dev',
       '  outfold filter [--mode ...] [--cmd ...]    Filter stdin -> stdout',
       '  outfold run [--host cli] -- <cmd...>       Run command through outfold preserving exit code',
+      '  outfold get <id|path> [START:END] [-q term] [-C n] | --list  Slice/search cached raw output',
+      '  outfold config export [file] [--patterns-only]  Export portable config/patterns JSON',
+      '  outfold config import <file> [--replace] [--project]  Import global or .outfold.json preset',
       '  outfold stats [--json]                     Show exact cl100k_base savings & cache status',
       '  outfold doctor [--json]                    Check runtime, hooks & plugin compatibility',
       '  outfold rtk [install|status]               Manage optional RTK integration',
       '  outfold uninstall [--yes] [--dry-run]      Remove host delegates & shared runtime'
     ].join('\n'));
     return;
+  }
+
+  if (cmd === 'config') {
+    const sub = args[1] || '';
+    if (sub === 'export') {
+      const patternsOnly = flag('--patterns-only');
+      const outFile = args.slice(2).find((a) => !a.startsWith('-')) || '';
+      const res = cmdConfigExport({ patternsOnly, outFile });
+      if (res.outFile) console.log(`[OK] Exported config -> ${res.outFile}`);
+      else console.log(JSON.stringify(res.payload, null, 2));
+      return;
+    }
+    if (sub === 'import') {
+      const inFile = args.slice(2).find((a) => !a.startsWith('-')) || '';
+      if (!inFile) {
+        console.error('Usage: outfold config import <file> [--replace] [--project]');
+        process.exit(2);
+      }
+      const res = cmdConfigImport(inFile, { replace: flag('--replace'), project: flag('--project') });
+      const pc = res.patternCounts;
+      console.log(`[OK] Imported -> ${res.target} (patterns: error=${pc.error}, warn=${pc.warn}, surface=${pc.surface}, ignore=${pc.ignore})`);
+      return;
+    }
+    console.error('Usage: outfold config <export [file] [--patterns-only] | import <file> [--replace] [--project]>');
+    process.exit(2);
   }
 
   if (cmd === 'stats') {

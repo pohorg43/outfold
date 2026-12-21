@@ -11,7 +11,7 @@ import { agyAdapter } from '../src/adapters/agy/adapter.mjs';
 import { claudeAdapter } from '../src/adapters/claude/adapter.mjs';
 import { matchRtkCommandEntry, shouldDelegateToRtk, tryRtkRewrite } from '../src/integrations/rtk.mjs';
 import { countTokensMetrics } from '../src/metrics/tokenizer.mjs';
-import { clearRawCache, describeCommandBucket, getRawCacheStats, readTotals, recordStat, recordStatDetached, saveRawOutput } from '../src/storage/index.mjs';
+import { clearRawCache, containsSensitiveSecrets, describeCommandBucket, getRawCacheStats, queryRawOutput, readTotals, recordStat, recordStatDetached, resolveRawCacheEntry, saveRawOutput } from '../src/storage/index.mjs';
 
 test('Config precedence, Tool/MCP policy, Shell policy, RTK attribution, and Tokenizer/Storage', async (t) => {
   await t.test('config precedence: OUTFOLD_DISABLED=1 > OUTFOLD_MODE > .outfold.json > global > defaults', () => {
@@ -208,6 +208,60 @@ test('Config precedence, Tool/MCP policy, Shell policy, RTK attribution, and Tok
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40);
       }
       assert.equal(bgRows, 2);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('raw-cache secret guard + queryRawOutput + resolveRawCacheEntry', () => {
+    assert.equal(containsSensitiveSecrets('ghp_1234567890abcdefghijklmnop'), true);
+    assert.equal(containsSensitiveSecrets('sk-proj-1234567890abcdefghijklmnop'), true);
+    assert.equal(containsSensitiveSecrets('-----BEGIN OPENSSH PRIVATE KEY-----'), true);
+    assert.equal(containsSensitiveSecrets('123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi'), true);
+    assert.equal(containsSensitiveSecrets('API_KEY=real_secret_token_987654321'), true);
+    assert.equal(containsSensitiveSecrets('API_KEY=YOUR_KEY_HERE_12345'), false);
+    assert.equal(containsSensitiveSecrets('ordinary build output ok'), false);
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'outfold-sec-'));
+    try {
+      const env = { OUTFOLD_HOME: path.join(tmp, 'home'), OUTFOLD_CONFIG_DIR: path.join(tmp, 'cfg') };
+      const cacheCfg = { enabled: true, skipSecrets: true, maxFiles: 5, maxMb: 10, singleMaxMb: 5, ttlHours: 24, dir: path.join(tmp, 'cache') };
+      const skipped = saveRawOutput('token=ghp_1234567890abcdefghijklmnop\n', cacheCfg, env);
+      assert.equal(skipped.skippedReason, 'secret');
+      assert.equal(skipped.path, '');
+
+      const sample = 'line1\nline2\nneedle here\nline4\nline5\n';
+      const saved = saveRawOutput(sample, cacheCfg, env);
+      assert.match(saved.id, /^r[0-9a-f]{12}$/);
+      assert.ok(resolveRawCacheEntry(saved.id.slice(1, 7), cacheCfg, env)?.path === saved.path);
+      assert.equal(resolveRawCacheEntry('../etc/passwd', cacheCfg, env), null);
+
+      assert.equal(queryRawOutput(sample, {}).text, sample);
+      assert.equal(queryRawOutput(sample, { range: '2:4' }).text, 'line2\nneedle here\nline4');
+      const qRes = queryRawOutput(sample, { queries: ['NEEDLE'], context: 1 });
+      assert.equal(qRes.matches, 1);
+      assert.ok(qRes.text.includes('L2: line2') && qRes.text.includes('L3: needle here') && qRes.text.includes('L4: line4'));
+      assert.throws(() => queryRawOutput(sample, { range: '5:2' }));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('loadConfig unions global + project patterns and clamps anomalies limits', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'outfold-pat-'));
+    try {
+      const proj = path.join(tmp, 'proj');
+      fs.mkdirSync(proj, { recursive: true });
+      const env = { OUTFOLD_HOME: path.join(tmp, 'home'), OUTFOLD_CONFIG_DIR: path.join(tmp, 'cfg') };
+      saveGlobalConfig({ patterns: { surface: ['GLOBAL_WARN'], ignore: ['noise_a'] }, anomalies: { maxErrors: 99, maxChars: -10 } }, { env });
+      fs.writeFileSync(path.join(proj, '.outfold.json'), JSON.stringify({ patterns: { surface: ['PROJ_WARN'], error: ['PROJ_ERR'] }, anomalies: { maxSpikes: 0 } }));
+      const cfg = loadConfig({ cwd: proj, env });
+      assert.deepEqual(cfg.patterns.surface, ['GLOBAL_WARN', 'PROJ_WARN']);
+      assert.deepEqual(cfg.patterns.error, ['PROJ_ERR']);
+      assert.deepEqual(cfg.patterns.ignore, ['noise_a']);
+      assert.equal(cfg.anomalies.maxErrors, 20);
+      assert.equal(cfg.anomalies.maxChars, 0);
+      assert.equal(cfg.anomalies.maxSpikes, 0);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

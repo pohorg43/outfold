@@ -47,7 +47,7 @@ export const CATEGORIES = Object.freeze([
   {
     id: 'logs_errors',
     tier: 'mixed',
-    rules: ['logcat-hdr', 'iso-log-hdr', 'syslog-hdr', 'access-log-hdr', 'git-log', 'repeat-lines', 'repeat-long-line', 'log-dedup', 'fs-err-fold', 'usage-wall', 'pipe-warn'],
+    rules: ['logcat-hdr', 'iso-log-hdr', 'syslog-hdr', 'access-log-hdr', 'git-log', 'repeat-lines', 'repeat-long-line', 'log-dedup', 'fs-err-fold', 'usage-wall', 'pipe-warn', 'numeric-template', 'cross-output-dedup'],
     title: { ru: 'Логи, дубли и лавины ошибок', en: 'Logs, Duplicates & Errors' },
     desc: {
       ru: 'Шапки logcat/ISO/syslog/access-log, git-log, повторы строк (lossless) + дедупликация логов, Permission denied и usage-стены (smart)',
@@ -95,6 +95,28 @@ export const OPT_IN_RULES = Object.freeze([
     desc: {
       ru: 'Удаляет BOM и подсвечивает невидимые zero-width/bidi-символы (защита от prompt injection)',
       en: 'Strips BOM and surfaces zero-width/bidi control characters (prompt-injection defense)'
+    }
+  },
+  {
+    id: 'numeric-template',
+    category: 'logs_errors',
+    tier: 'smart',
+    experimental: true,
+    title: { ru: 'Числовые шаблоны [experimental]', en: 'Numeric templates [experimental]' },
+    desc: {
+      ru: 'Экспериментально (выкл. по умолчанию): сворачивает 5+ подряд идущих однотипных метрик/строк, отличающихся только числами',
+      en: 'Experimental (off by default): folds 5+ consecutive metric/log lines that differ only in numbers'
+    }
+  },
+  {
+    id: 'cross-output-dedup',
+    category: 'logs_errors',
+    tier: 'smart',
+    experimental: true,
+    title: { ru: 'Межвыводная дедупликация [experimental]', en: 'Cross-output dedup [experimental]' },
+    desc: {
+      ru: 'Экспериментально (выкл. по умолчанию): сворачивает повторяющиеся блоки между недавними shell-выводами (TTL 5 мин, не трогает MCP)',
+      en: 'Experimental (off by default): folds repeated blocks across recent shell outputs (5 min TTL, skips MCP)'
     }
   }
 ]);

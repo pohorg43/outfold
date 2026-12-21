@@ -15,8 +15,22 @@ export const DEFAULT_CONFIG = Object.freeze({
   rules: { disabled: [], enabled: [] },
   tools: { allow: [], deny: [] },
   budgets: { maxChars: 24000, maxLines: 400 },
+  anomalies: {
+    maxErrors: 5,
+    maxSpikes: 3,
+    maxRare: 3,
+    maxSurface: 5,
+    maxChars: 1600
+  },
+  patterns: {
+    error: [],
+    warn: [],
+    surface: [],
+    ignore: []
+  },
   rawCache: {
     enabled: true,
+    skipSecrets: true,
     maxFiles: 30,
     maxMb: 50,
     singleMaxMb: 25,
@@ -93,8 +107,22 @@ export function normalizeConfig(raw = {}, hostId = '') {
       maxChars: clampInt(effBudgets?.maxChars, DEFAULT_CONFIG.budgets.maxChars, 1000, 500000),
       maxLines: clampInt(effBudgets?.maxLines, DEFAULT_CONFIG.budgets.maxLines, 20, 20000)
     },
+    anomalies: {
+      maxErrors: clampInt(merged.anomalies?.maxErrors, DEFAULT_CONFIG.anomalies.maxErrors, 0, 20),
+      maxSpikes: clampInt(merged.anomalies?.maxSpikes, DEFAULT_CONFIG.anomalies.maxSpikes, 0, 20),
+      maxRare: clampInt(merged.anomalies?.maxRare, DEFAULT_CONFIG.anomalies.maxRare, 0, 20),
+      maxSurface: clampInt(merged.anomalies?.maxSurface, DEFAULT_CONFIG.anomalies.maxSurface, 0, 20),
+      maxChars: clampInt(merged.anomalies?.maxChars, DEFAULT_CONFIG.anomalies.maxChars, 0, 8000)
+    },
+    patterns: {
+      error: uniqStrings(merged.patterns?.error).filter((s) => s.length <= 200).slice(0, 32),
+      warn: uniqStrings(merged.patterns?.warn).filter((s) => s.length <= 200).slice(0, 32),
+      surface: uniqStrings(merged.patterns?.surface).filter((s) => s.length <= 200).slice(0, 32),
+      ignore: uniqStrings(merged.patterns?.ignore).filter((s) => s.length <= 200).slice(0, 32)
+    },
     rawCache: {
       enabled: merged.rawCache?.enabled !== false,
+      skipSecrets: merged.rawCache?.skipSecrets !== false,
       maxFiles: clampInt(merged.rawCache?.maxFiles, DEFAULT_CONFIG.rawCache.maxFiles, 1, 500),
       maxMb: clampInt(merged.rawCache?.maxMb, DEFAULT_CONFIG.rawCache.maxMb, 1, 2048),
       singleMaxMb: clampInt(merged.rawCache?.singleMaxMb, DEFAULT_CONFIG.rawCache.singleMaxMb, 1, 512),

@@ -58,7 +58,7 @@ outfold uninstall --yes               # полное удаление делег
 - **100% офлайн-рантайм:** никакой HTTP-телеметрии; текст выводов никогда не сохраняется в файлы статистики.
 
 <!-- outfold:categories:start -->
-## Категории сжатия (8 категорий · 67 по умолчанию + 1 опционально)
+## Категории сжатия (8 категорий · 67 по умолчанию + 3 опционально)
 
 | # | Категория | Правила | Уровень | Покрытие |
 | :-: | :--- | :-: | :-: | :--- |
@@ -66,7 +66,7 @@ outfold uninstall --yes               # полное удаление делег
 | 2 | `paths_dicts` | 12 | `lossless` + `smart` | $HOME -> ~, пути $P..$P4, path-tree, URL $U..$U3, символы $S1..$S8, литералы $V1..$V4, CSV/TSV $C1..$C8, prefix-group, grep/diff заголовки (lossless) + сжатие результатов поиска (smart) |
 | 3 | `structured_data` | 8 | `lossless` + `smart` | Компактный JSON, Struct(k=v), Markdown/web очистка (lossless) + JSON/NDJSON/XML/ASCII таблицы в TSV (smart) |
 | 4 | `builds_tests` | 11 | `smart` | Gradle, .NET/MSBuild, Docker BuildKit, pytest/cargo/go/jest, rustc/clippy/gcc, winget, pip, apt, Maven |
-| 5 | `logs_errors` | 11 | `lossless` + `smart` | Шапки logcat/ISO/syslog/access-log, git-log, повторы строк (lossless) + дедупликация логов, Permission denied и usage-стены (smart) |
+| 5 | `logs_errors` | 11+2 | `lossless` + `smart` | Шапки logcat/ISO/syslog/access-log, git-log, повторы строк (lossless) + дедупликация логов, Permission denied и usage-стены (smart) (+ экспериментально `numeric-template`, `cross-output-dedup`) |
 | 6 | `stacks_processes` | 4 | `smart` | Свёртка фреймворковых кадров Python/Node/JVM, очистка ps-обёрток, вынесение колонок ps -Af и серий --add-opens |
 | 7 | `binary_re` | 7 | `lossless` + `smart` | Нули/FF hexdump, ELF64, <.+0x..>, nop-следы (lossless) + сырые опкоды дизасма и javap -v (smart) |
 | 8 | `budgets` | 6 | `smart` | Адаптивная свёртка середины, бюджет крупных diff (stat + ханки + raw-cache), обрезка >4KB строк/блобов и RLE однородных массивов |

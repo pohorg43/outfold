@@ -17,7 +17,7 @@ import { ANSI_RE, DIVIDER_RE, trimTrailingHorizWs, collapsePaddingOutsideQuotes,
 import { foldRepeatedDeepPathPrefix, foldRepeatedUrlPrefix, foldRepeatedSymbols, foldRepeatedLiterals, foldDelimitedTableDict, foldRepeatedLinePrefixes, foldGrepByFile, foldSameValueSuffixRuns, foldPathTree, foldDiffHeaders, foldSearchResults } from '../rules/paths-dicts.mjs';
 import { tryCompactJsonBlock, compactEmbeddedJsonBlocks, compactNdjsonLines, foldAsciiTables, foldStructRecords, foldXmlTables, foldNdjsonTables, foldWebMarkdown } from '../rules/structured.mjs';
 import { foldPipSatisfied, dedupPythonWarnings, foldPytestPassed, foldGradleTasks, foldAptProgress, foldBuildProgress, foldDotnetMsbuild, foldDockerBuildkit, foldTestRunners, foldBlockProgress, foldCompilerDiagnostics } from '../rules/builds-tests.mjs';
-import { foldSyslogHeaders, foldLogcatHeaders, foldIsoLogHeaders, foldAccessLogHeaders, foldGitLog, foldRepeatedLongLines, normalizeLogSignature, foldFsErrorFloods, foldAccidentalUsageWalls } from '../rules/logs-errors.mjs';
+import { foldSyslogHeaders, foldLogcatHeaders, foldIsoLogHeaders, foldAccessLogHeaders, foldGitLog, foldRepeatedLongLines, normalizeLogSignature, foldFsErrorFloods, foldAccidentalUsageWalls, foldNumericTemplates, extractVerbatimHashes, foldCrossOutputRepeats } from '../rules/logs-errors.mjs';
 import { foldPythonTracebacks, foldJvmStackTraces, foldNodeStackTraces, foldPsAndJvmNoise, foldPsProcessRows } from '../rules/stacks-procs.mjs';
 import { matchUniformHexLine, foldElfLeadingZeros, foldDisasmSelfSymbols, foldDisasmNopSleds, foldDisasmOpcodes, foldJavapBoilerplate } from '../rules/binary-re.mjs';
 import { rleRepeatedArrayLiterals, foldMiddleToBudget, foldDiffToBudget } from '../rules/budgets.mjs';
@@ -558,6 +558,23 @@ export function createEngine(config = {}, deps = {}) {
       if (allow('array-rle')) lines = rleRepeatedArrayLiterals(lines, rules);
       runSmartFold(allow('ndjson-table'), foldNdjsonTables, true);
       runSmartFold(allow('xml-table'), foldXmlTables, !isDiff);
+      runSmartFold(allow('numeric-template'), foldNumericTemplates, !isDiff);
+      if (
+        !isDiff &&
+        allow('cross-output-dedup') &&
+        (ctx.tool === 'shell' || ctx.allowCrossDedup === true) &&
+        typeof deps.loadRecentFingerprints === 'function' &&
+        typeof deps.hashLine === 'function'
+      ) {
+        try {
+          const prev = deps.loadRecentFingerprints(ctx.recentNs || '');
+          const cr = foldCrossOutputRepeats(lines, prev, rules, deps.hashLine);
+          if (cr.folded) {
+            lines = cr.lines;
+            needsRawRecall = true;
+          }
+        } catch {}
+      }
 
       // Optional JS custom rule plugins (extension point for v1.1+)
       for (const custom of customRules) {
@@ -601,6 +618,8 @@ export function createEngine(config = {}, deps = {}) {
         const foldedMid = foldMiddleToBudget(effLines, rules, {
           maxLines,
           maxChars,
+          anomalies: ctx.anomalies ?? config.anomalies,
+          patterns: ctx.patterns ?? config.patterns,
           makeMarker: (omitted) => `  ... (${omitted} middle lines omitted${recallNote})`
         });
         if (foldedMid) {
@@ -641,9 +660,24 @@ export function createEngine(config = {}, deps = {}) {
 
     // Phase 4: Post-guards
     const guard = enforcePostGuards(rawText, candidate, { isDiff, hadRules: rules.size > 0, allowDiffBudget: rules.has('diff-budget') });
+    const saveCrossWindow = (finalText) => {
+      if (
+        allow('cross-output-dedup') &&
+        (ctx.tool === 'shell' || ctx.allowCrossDedup === true) &&
+        typeof deps.saveRecentFingerprints === 'function' &&
+        typeof deps.hashLine === 'function'
+      ) {
+        try {
+          const hashes = extractVerbatimHashes(rawText, finalText, deps.hashLine);
+          deps.saveRecentFingerprints(ctx.recentNs || '', hashes);
+        } catch {}
+      }
+    };
     if (!guard.ok) {
+      saveCrossWindow(rawText);
       return { text: rawText, changed: false, rawChars, outChars: rawChars, savedChars: 0, rules: [], rawPath: '' };
     }
+    saveCrossWindow(guard.text);
     return {
       text: guard.text,
       changed: true,

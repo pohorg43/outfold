@@ -992,3 +992,198 @@ export function foldGitLog(lines, rules, mode = 'smart') {
 
   return { lines, folded: false, usedSmart: false };
 }
+
+const EXP_NUM_RE = /[+-]?(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
+const EXP_SKIP_NUM_LINE_RE =
+  /^(?:\s*\d+(?:,\d+)*[:-]\s|[+-]|\[numeric-template:)|\b(?:ERROR|FATAL|CRITICAL|FAIL|FAILED|Exception|Traceback|panic)\b/i;
+
+function extractNumericTemplateParts(line) {
+  if (!line || line.length < 16 || line.length > 1024 || line.includes('#')) return null;
+  if (EXP_SKIP_NUM_LINE_RE.test(line)) return null;
+  const fragments = [];
+  const values = [];
+  let prev = 0;
+  let shapeLen = 0;
+  EXP_NUM_RE.lastIndex = 0;
+  let m;
+  while ((m = EXP_NUM_RE.exec(line)) !== null) {
+    if (values.length >= 10) return null;
+    let start = m.index;
+    const tok = m[0];
+    if ((tok[0] === '+' || tok[0] === '-') && start > 0 && /[A-Za-z0-9._]/.test(line[start - 1])) {
+      start += 1;
+    }
+    const frag = line.slice(prev, start);
+    fragments.push(frag);
+    shapeLen += frag.length;
+    values.push(line.slice(start, m.index + tok.length));
+    prev = m.index + tok.length;
+  }
+  if (!values.length) return null;
+  const tail = line.slice(prev);
+  fragments.push(tail);
+  shapeLen += tail.length;
+  if (shapeLen < 12) return null;
+  return { sig: fragments.join('\0'), fragments, values };
+}
+
+/**
+ * EXPERIMENTAL (opt-in, off by default): Folds 5+ consecutive metric/log lines
+ * that share an identical non-numeric template and differ only in numbers.
+ */
+export function foldNumericTemplates(lines, rules) {
+  if (!lines || lines.length < 5) return { lines, folded: false };
+  const out = [];
+  let folded = false;
+  for (let i = 0; i < lines.length; ) {
+    const p0 = extractNumericTemplateParts(lines[i]);
+    if (!p0) {
+      out.push(lines[i++]);
+      continue;
+    }
+    const run = [p0];
+    let j = i + 1;
+    while (j < lines.length) {
+      const pj = extractNumericTemplateParts(lines[j]);
+      if (!pj || pj.sig !== p0.sig) break;
+      run.push(pj);
+      j++;
+    }
+    if (run.length >= 5) {
+      const varying = [];
+      for (let col = 0; col < p0.values.length; col++) {
+        const firstVal = p0.values[col];
+        if (run.some((r) => r.values[col] !== firstVal)) varying.push(col);
+      }
+      if (varying.length > 0) {
+        const varySet = new Set(varying);
+        let tpl = p0.fragments[0];
+        for (let col = 0; col < p0.values.length; col++) {
+          tpl += (varySet.has(col) ? '#' : p0.values[col]) + p0.fragments[col + 1];
+        }
+        const block = [
+          `[numeric-template: ${run.length} rows | # = varying cols]`,
+          tpl,
+          ...run.map((r) => varying.map((col) => r.values[col]).join(' '))
+        ];
+        let origLen = 0;
+        for (let k = i; k < j; k++) origLen += lines[k].length + 1;
+        const newLen = block.reduce((acc, l) => acc + l.length + 1, 0);
+        if (newLen < origLen * 0.85) {
+          folded = true;
+          rules.add('numeric-template');
+          out.push(...block);
+          i = j;
+          continue;
+        }
+      }
+    }
+    for (let k = i; k < j; k++) out.push(lines[k]);
+    i = j;
+  }
+  return { lines: folded ? out : lines, folded };
+}
+
+const CRITICAL_KEEP_RE =
+  /\b(?:ERROR|FATAL|CRITICAL|SEVERE|PANIC|FAIL|FAILED|Exception|Traceback|BUILD FAILED|FAILURE:|test result:|Summary \[)\b/i;
+
+const SUMMARY_TAIL_RE =
+  /^\s*(?:=*\s*\d+\s+(?:passed|failed|skipped|errors?)\b|test result:|tests run:|all checks passed|BUILD (?:SUCCESSFUL|FAILED))/i;
+
+/**
+ * Computes hashes only for lines that appear verbatim in both `rawText` and `finalText`
+ * (so synthetic markers are never indexed into the cross-output ring buffer).
+ */
+export function extractVerbatimHashes(rawText, finalText, hashFn) {
+  if (!rawText || !finalText || typeof hashFn !== 'function') return [];
+  const rawSet = new Set(rawText.replace(/\r\n/g, '\n').split('\n'));
+  const shown = finalText.replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  for (let i = 0; i < shown.length && out.length < 1200; i++) {
+    const l = shown[i];
+    out.push(rawSet.has(l) ? hashFn(l) : '');
+  }
+  return out;
+}
+
+/**
+ * EXPERIMENTAL (opt-in, off by default): Folds contiguous blocks (>=6 lines, >=180 chars)
+ * already shown verbatim in recent shell outputs for the same (host, session, cwd).
+ */
+export function foldCrossOutputRepeats(lines, previousEntries, rules, hashFn) {
+  if (!lines || lines.length < 8 || lines.length > 1200) return { lines, folded: false };
+  if (!Array.isArray(previousEntries) || !previousEntries.length || typeof hashFn !== 'function') {
+    return { lines, folded: false };
+  }
+  const n = lines.length;
+  const curHashes = lines.map((l) => hashFn(l));
+  const curSet = new Set(curHashes);
+  const index = new Map();
+  let possible = false;
+
+  for (let pIdx = 0; pIdx < previousEntries.length; pIdx++) {
+    const prev = previousEntries[pIdx]?.hashes;
+    if (!Array.isArray(prev)) continue;
+    for (let j = 0; j < prev.length; j++) {
+      const h = prev[j];
+      if (!h || !curSet.has(h)) continue;
+      let list = index.get(h);
+      if (!list) {
+        list = [];
+        index.set(h, list);
+      }
+      if (list.length < 12) {
+        list.push([pIdx, j]);
+        possible = true;
+      }
+    }
+  }
+  if (!possible) return { lines, folded: false };
+
+  const protectedMask = lines.map((l) => CRITICAL_KEEP_RE.test(l));
+  for (let i = Math.max(0, n - 10); i < n; i++) {
+    if (SUMMARY_TAIL_RE.test(lines[i])) protectedMask[i] = true;
+  }
+
+  const out = [];
+  let folded = false;
+  let i = 0;
+  while (i < n) {
+    if (protectedMask[i]) {
+      out.push(lines[i++]);
+      continue;
+    }
+    const candidates = index.get(curHashes[i]);
+    if (!candidates) {
+      out.push(lines[i++]);
+      continue;
+    }
+    let bestLen = 0;
+    for (const [pIdx, j] of candidates) {
+      const prev = previousEntries[pIdx].hashes;
+      const limit = Math.min(n - i, prev.length - j);
+      if (limit <= bestLen) continue;
+      let k = 0;
+      while (k < limit && !protectedMask[i + k] && curHashes[i + k] === prev[j + k]) k++;
+      if (k > bestLen) bestLen = k;
+    }
+    if (bestLen >= 6) {
+      const edge = bestLen >= 8 ? 1 : 0;
+      const start = i + edge;
+      const end = i + bestLen - edge;
+      let blockChars = 0;
+      for (let k = start; k < end; k++) blockChars += lines[k].length + 1;
+      if (end > start && blockChars >= 180) {
+        if (edge) out.push(lines[i]);
+        out.push(`  ... (${end - start} lines L${start + 1}-L${end} repeated from recent shell output)`);
+        if (edge) out.push(lines[i + bestLen - 1]);
+        folded = true;
+        rules.add('cross-output-dedup');
+        i += bestLen;
+        continue;
+      }
+    }
+    out.push(lines[i++]);
+  }
+  return { lines: folded ? out : lines, folded };
+}

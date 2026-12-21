@@ -60,7 +60,7 @@ outfold uninstall --yes               # remove all host delegates & shared runti
 - **100% Offline Runtime:** zero HTTP telemetry; raw output text is never persisted to stats files.
 
 <!-- outfold:categories:start -->
-## Compression Categories (8 Categories · 67 Default + 1 Opt-in)
+## Compression Categories (8 Categories · 67 Default + 3 Opt-in)
 
 | # | Category | Rules | Tier | Coverage |
 | :-: | :--- | :-: | :-: | :--- |
@@ -68,7 +68,7 @@ outfold uninstall --yes               # remove all host delegates & shared runti
 | 2 | `paths_dicts` | 12 | `lossless` + `smart` | $HOME -> ~, $P..$P4 paths, path-tree, $U..$U3 URLs, $S1..$S8 symbols, $V1..$V4 literals, CSV/TSV $C1..$C8, prefix-group, grep/diff headers (lossless) + search result compaction (smart) |
 | 3 | `structured_data` | 8 | `lossless` + `smart` | JSON compaction, Struct(k=v) & web/Markdown cleanup (lossless) + JSON/NDJSON/XML/ASCII tables to TSV (smart) |
 | 4 | `builds_tests` | 11 | `smart` | Gradle, .NET/MSBuild, Docker BuildKit, pytest/cargo/go/jest, rustc/clippy/gcc, winget, pip, apt, Maven |
-| 5 | `logs_errors` | 11 | `lossless` + `smart` | logcat/ISO/syslog/access-log headers, git-log & line repeats (lossless) + log dedup, fs error floods & usage walls (smart) |
+| 5 | `logs_errors` | 11+2 | `lossless` + `smart` | logcat/ISO/syslog/access-log headers, git-log & line repeats (lossless) + log dedup, fs error floods & usage walls (smart) (+ opt-in experimental `numeric-template`, `cross-output-dedup`) |
 | 6 | `stacks_processes` | 4 | `smart` | Python/Node/JVM vendor frame folding, ps wrapper cleanup, ps -Af column hoisting, and --add-opens bursts |
 | 7 | `binary_re` | 7 | `lossless` + `smart` | All-00/FF hexdump, ELF64 zeros, <.+0x..>, nop sleds (lossless) + raw disasm opcodes & javap -v (smart) |
 | 8 | `budgets` | 6 | `smart` | Adaptive middle-folding, oversized diff budget (stat + hunks + raw-cache), >4KB single-line/blob trimming, and homogeneous array RLE |

@@ -4,7 +4,7 @@
  */
 
 const OUTFOLD_MARKER_RE =
-  /(?:\[full output: [^\]]+\]|\[full raw JSON: [^\]]+\]|\[partial raw \([^\]]+\): [^\]]+\]|\[JSON[^\n\]]* -> (?:TSV|summary):|\.\.\. \(\d+ middle (?:lines|table rows) omitted)/;
+  /(?:\[full output: [^\]]+\]|\[full raw JSON: [^\]]+\]|\[partial raw \([^\]]+\): [^\]]+\]|\[(?:JSON[^\n\]]*|NDJSON) -> (?:TSV|summary):|repeated from recent shell output\)|\.\.\. \(\d+ middle (?:lines|table rows) omitted)/;
 
 const FOREIGN_SPILL_RE =
   /(?:^|\n)(?:Full output saved:|Output truncated; full output:|full output saved to |\s*\[\d+ lines? omitted by tokf\]|\[(?:token-saver|context-mode|headroom|CCR)[:\s]|\[delta:\s*\+\d+\s+-\d+\])/im;

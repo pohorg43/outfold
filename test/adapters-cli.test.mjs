@@ -349,6 +349,43 @@ test('Thin adapters (agy, opencode, pi, claude) lifecycle and scriptable CLI com
       assert.ok(statsJson.totals.tokenizedRows >= 2);
       assert.ok(statsJson.totals.savedTokens > 0);
 
+      // outfold get CLI e2e (list, range slice, literal query, invalid ID)
+      const cacheDir = path.join(tmp, 'get-cache');
+      const cfgFile = path.join(env.OUTFOLD_CONFIG_DIR, 'config.json');
+      fs.mkdirSync(cacheDir, { recursive: true });
+      fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
+      fs.writeFileSync(cfgFile, JSON.stringify({ rawCache: { enabled: true, dir: cacheDir } }));
+      const sampleFile = path.join(cacheDir, 'rabcdef012345.txt');
+      fs.writeFileSync(sampleFile, 'alpha\nbeta\ngamma needle\ndelta\nepsilon\n');
+      const listRes = spawnSync(process.execPath, [BIN, 'get', '--list'], { encoding: 'utf8', env });
+      assert.equal(listRes.status, 0, listRes.stderr);
+      assert.ok(listRes.stdout.includes('rabcdef012345'));
+      const sliceRes = spawnSync(process.execPath, [BIN, 'get', 'abcdef01', '2:4'], { encoding: 'utf8', env });
+      assert.equal(sliceRes.status, 0, sliceRes.stderr);
+      assert.equal(sliceRes.stdout, 'beta\ngamma needle\ndelta');
+      const qRes = spawnSync(process.execPath, [BIN, 'get', 'rabcdef012345', '-q', 'NEEDLE', '-C', '1'], { encoding: 'utf8', env });
+      assert.equal(qRes.status, 0, qRes.stderr);
+      assert.ok(qRes.stdout.includes('L3: gamma needle'));
+      const badRes = spawnSync(process.execPath, [BIN, 'get', '../etc/passwd'], { encoding: 'utf8', env });
+      assert.equal(badRes.status, 1);
+
+      // outfold config export/import e2e
+      const presetFile = path.join(tmp, 'preset.json');
+      fs.writeFileSync(presetFile, JSON.stringify({ patterns: { surface: ['MY_PRESET_WARN'], error: ['MY_PRESET_ERR'] }, anomalies: { maxRare: 4 } }));
+      const impRes = spawnSync(process.execPath, [BIN, 'config', 'import', presetFile], { encoding: 'utf8', env });
+      assert.equal(impRes.status, 0, impRes.stderr);
+      assert.ok(impRes.stdout.includes('surface=1'));
+      const expRes = spawnSync(process.execPath, [BIN, 'config', 'export', '--patterns-only'], { encoding: 'utf8', env });
+      assert.equal(expRes.status, 0, expRes.stderr);
+      const expJson = JSON.parse(expRes.stdout);
+      assert.deepEqual(expJson.patterns.surface, ['MY_PRESET_WARN']);
+      assert.equal(expJson.anomalies.maxRare, 4);
+      const projDir = path.join(tmp, 'proj-imp');
+      fs.mkdirSync(projDir, { recursive: true });
+      const impProj = spawnSync(process.execPath, [BIN, 'config', 'import', presetFile, '--project'], { encoding: 'utf8', cwd: projDir, env });
+      assert.equal(impProj.status, 0, impProj.stderr);
+      assert.ok(fs.existsSync(path.join(projDir, '.outfold.json')));
+
       cmdUninstall({ env });
       const settingsAfter = JSON.parse(fs.readFileSync(path.join(env.CLAUDE_CONFIG_DIR, 'settings.json'), 'utf8'));
       assert.equal(settingsAfter.hooks.PreToolUse.length, 1);

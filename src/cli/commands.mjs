@@ -172,6 +172,101 @@ export function cmdDoctor(env = process.env) {
   return { ok, version: VERSION, checks, hosts: hostReports };
 }
 
+export function cmdConfigExport({ patternsOnly = false, outFile = '', env = process.env } = {}) {
+  const cfg = loadConfig({ env });
+  const payload = patternsOnly
+    ? { schemaVersion: cfg.schemaVersion, anomalies: cfg.anomalies, patterns: cfg.patterns }
+    : {
+        schemaVersion: cfg.schemaVersion,
+        mode: cfg.mode,
+        mcpPolicy: cfg.mcpPolicy,
+        categories: cfg.categories,
+        rules: cfg.rules,
+        budgets: cfg.budgets,
+        anomalies: cfg.anomalies,
+        patterns: cfg.patterns,
+        rawCache: { enabled: cfg.rawCache.enabled, skipSecrets: cfg.rawCache.skipSecrets }
+      };
+  if (outFile) {
+    const abs = path.resolve(outFile);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+    return { payload, outFile: abs };
+  }
+  return { payload, outFile: '' };
+}
+
+function unionPatterns(base = {}, incoming = {}) {
+  const uniq = (a, b) => [...new Set([...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])])];
+  return {
+    error: uniq(base.error, incoming.error),
+    warn: uniq(base.warn, incoming.warn),
+    surface: uniq(base.surface, incoming.surface),
+    ignore: uniq(base.ignore, incoming.ignore)
+  };
+}
+
+export function cmdConfigImport(inFile, { replace = false, project = false, cwd = process.cwd(), env = process.env } = {}) {
+  const abs = path.resolve(String(inFile || ''));
+  if (!inFile || !fs.existsSync(abs)) {
+    throw new Error(`Config file not found: ${inFile}`);
+  }
+  const incoming = JSON.parse(fs.readFileSync(abs, 'utf8'));
+  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+    throw new Error('Invalid config JSON: expected an object.');
+  }
+
+  if (project) {
+    const target = path.join(path.resolve(cwd), '.outfold.json');
+    let cur = {};
+    if (!replace && fs.existsSync(target)) {
+      try {
+        cur = JSON.parse(fs.readFileSync(target, 'utf8')) || {};
+      } catch {
+        cur = {};
+      }
+    }
+    const next = replace ? { ...incoming } : { ...cur, ...incoming };
+    if (!replace && (cur.patterns || incoming.patterns)) {
+      next.patterns = unionPatterns(cur.patterns, incoming.patterns);
+    }
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, JSON.stringify(next, null, 2) + '\n', 'utf8');
+    const pc = next.patterns || {};
+    return {
+      target,
+      config: next,
+      patternCounts: {
+        error: (pc.error || []).length,
+        warn: (pc.warn || []).length,
+        surface: (pc.surface || []).length,
+        ignore: (pc.ignore || []).length
+      }
+    };
+  }
+
+  const current = loadConfig({ env });
+  const merged = replace ? { ...incoming } : { ...current, ...incoming };
+  if (!replace) {
+    if (incoming.anomalies) merged.anomalies = { ...current.anomalies, ...incoming.anomalies };
+    if (incoming.patterns) merged.patterns = unionPatterns(current.patterns, incoming.patterns);
+    if (incoming.budgets) merged.budgets = { ...current.budgets, ...incoming.budgets };
+    if (incoming.rawCache) merged.rawCache = { ...current.rawCache, ...incoming.rawCache };
+  }
+  const { file, config } = saveGlobalConfig(merged, { env });
+  const pc = config.patterns || {};
+  return {
+    target: file,
+    config,
+    patternCounts: {
+      error: (pc.error || []).length,
+      warn: (pc.warn || []).length,
+      surface: (pc.surface || []).length,
+      ignore: (pc.ignore || []).length
+    }
+  };
+}
+
 export async function runInteractiveTui(env = process.env) {
   const tui = new TuiScreen();
   tui.enter();
@@ -282,7 +377,7 @@ export async function runInteractiveTui(env = process.env) {
           })),
           ...OPT_IN_RULES.map((r) => ({
             value: `opt:${r.id}`,
-            label: `${r.id.padEnd(17)} (opt-in)`,
+            label: `${r.id.padEnd(19)} ${r.experimental ? '(opt-in, experimental)' : '(opt-in)'}`,
             checked: enOpt.has(r.id),
             hint: r.title.en
           }))

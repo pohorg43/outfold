@@ -116,6 +116,34 @@ const RATCHET_CASES = [
         `  336:                         HardwareBentoTile(`
       ].join('\n'))
     ].join('\n') + '\n'
+  },
+  {
+    name: 'heterogeneous JSON array with constant fields + sparse nested meta',
+    minPct: 80,
+    expectedRule: 'json-table',
+    input: JSON.stringify(
+      Array.from({ length: 30 }, (_, i) =>
+        i % 8 === 3
+          ? { id: i + 1, org: 'https://api.github.com/repos/acme/platform', env: 'production-eu-west-1', latencyMs: 12 + (i % 7), ok: true, meta: { retry: 2 } }
+          : { id: i + 1, org: 'https://api.github.com/repos/acme/platform', env: 'production-eu-west-1', latencyMs: 12 + (i % 7), ok: true }
+      )
+    ) + '\n'
+  },
+  {
+    name: 'nested wrapper JSON array (depth 2)',
+    minPct: 55,
+    expectedRule: 'json-table',
+    input: JSON.stringify({
+      apiVersion: 'v2',
+      data: {
+        items: Array.from({ length: 20 }, (_, i) => ({
+          id: i + 100,
+          project: 'com.acme.platform.core.runtime',
+          status: i === 5 ? 'degraded' : 'healthy',
+          ms: 10 + i
+        }))
+      }
+    }) + '\n'
   }
 ];
 

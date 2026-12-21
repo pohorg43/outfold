@@ -1,0 +1,39 @@
+name: Pattern / Preset Request
+description: Propose a new error/warning pattern or shareable preset for outfold
+title: "[pattern]: "
+labels: ["enhancement", "patterns"]
+body:
+  - type: input
+    id: tool
+    attributes:
+      label: Tool / CLI / Framework
+      placeholder: e.g. bazel, flutter, custom-cli
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Category
+      options:
+        - error
+        - warn
+        - surface (always keep visible)
+        - preset (.outfold.json)
+    validations:
+      required: true
+  - type: textarea
+    id: sample
+    attributes:
+      label: Sample log lines (anonymized, no secrets)
+      description: Paste 3-10 representative lines including at least 1 line that should match and (optionally) 1 benign line that should NOT match.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: config_snippet
+    attributes:
+      label: Optional `.outfold.json` pattern snippet
+      description: Share the literal strings or `/regex/` patterns you tested locally.
+      render: json
+    validations:
+      required: false

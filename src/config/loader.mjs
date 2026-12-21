@@ -58,6 +58,19 @@ export function loadConfig({ host = '', cwd = process.cwd(), env = process.env, 
   if (globalRaw) merged = deepMerge(merged, globalRaw);
   if (projectRaw) merged = deepMerge(merged, projectRaw);
 
+  // Union user pattern lists across global + project configs instead of overwriting
+  if (globalRaw?.patterns && projectRaw?.patterns) {
+    const unionList = (a, b) => [
+      ...new Set([...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])])
+    ];
+    merged.patterns = {
+      error: unionList(globalRaw.patterns.error, projectRaw.patterns.error),
+      warn: unionList(globalRaw.patterns.warn, projectRaw.patterns.warn),
+      surface: unionList(globalRaw.patterns.surface, projectRaw.patterns.surface),
+      ignore: unionList(globalRaw.patterns.ignore, projectRaw.patterns.ignore)
+    };
+  }
+
   const cfg = normalizeConfig(merged, host);
 
   // Environment overrides

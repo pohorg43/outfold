@@ -7,11 +7,16 @@ import { normalizeConfig } from '../src/config/schema.mjs';
 test('Rule modules, category gating, and ReDoS performance guard', async (t) => {
   const mk = (patch = {}) => createEngine(normalizeConfig({ rawCache: { enabled: false }, ...patch }), { homeDir: '/home/dev' });
 
-  await t.test('registry exposes 8 categories and 67 default + 1 opt-in rules', () => {
+  await t.test('registry exposes 8 categories and 67 default + 3 opt-in rules', () => {
     assert.equal(CATEGORIES.length, 8);
     assert.equal(DEFAULT_RULE_COUNT, 67);
-    assert.equal(OPT_IN_RULES.length, 1);
-    assert.equal(OPT_IN_RULES[0].id, 'hidden-unicode');
+    assert.equal(OPT_IN_RULES.length, 3);
+    assert.deepEqual(
+      OPT_IN_RULES.map((r) => r.id),
+      ['hidden-unicode', 'numeric-template', 'cross-output-dedup']
+    );
+    assert.equal(OPT_IN_RULES[1].experimental, true);
+    assert.equal(OPT_IN_RULES[2].experimental, true);
   });
 
   await t.test('terminal + opt-in hidden-unicode gating works cleanly', () => {
@@ -499,5 +504,179 @@ test('Rule modules, category gating, and ReDoS performance guard', async (t) => 
     const rDiv = mk({ mode: 'lossless' }).process(divLine);
     assert.ok(rDiv.rules.includes('dividers'));
     assert.equal(rDiv.text, '526:            |________\n');
+  });
+
+  await t.test('v1.4.0: budget anomaly surfacing (ISO ERROR, long clue, prefix-group IQR spike, rare row, JSON errors:0 suppression)', () => {
+    const lines = [];
+    for (let i = 0; i < 320; i++) {
+      if (i === 119) lines.push(`2026-12-21T10:00:00Z INFO upstream_hint_0: cache partition cold after failover event ${'x'.repeat(150)}`);
+      else if (i === 120) lines.push('2026-12-21T10:00:01Z ERROR worker_0: connection reset by peer while flushing batch');
+      else if (i === 160) lines.push('2026-12-21T10:00:02Z NOTICE unusual_cfg_mode_0 activated fallback_pool=alpha');
+      else if (i === 190) lines.push('2026-12-21T10:00:03Z METRIC req_ok latency=9850ms queue=42');
+      else if (i >= 100 && i < 120) lines.push(`{"seq":${i},"errors":0,"warnings":[],"failed":false,"status":"ok"}`);
+      else lines.push(`2026-12-21T10:00:04Z METRIC req_ok latency=${10 + (i % 16)}ms queue=${(i % 5) + 1}`);
+    }
+    const r = mk({ mode: 'smart', budgets: { maxLines: 120, maxChars: 6000 } }).process(lines.join('\n') + '\n');
+    assert.ok(r.text.includes('ERROR worker_0:'));
+    assert.ok(r.text.includes('upstream_hint_0:'));
+    assert.ok(r.text.includes('latency=9850ms'));
+    assert.ok(r.text.includes('unusual_cfg_mode_0'));
+    assert.ok(!/! L\d+:.*"errors":0/.test(r.text));
+    assert.ok(!/^\s*│ L\d+: \[prefix \(/m.test(r.text));
+    assert.ok(!/^\s*\* L\d+: seq\terrors/m.test(r.text));
+  });
+
+  await t.test('v1.4.0: unified JSON/NDJSON tables (const hoist, sparse +extra, depth-2 wrapper)', () => {
+    const hetero = JSON.stringify(
+      Array.from({ length: 12 }, (_, i) =>
+        i === 3
+          ? { id: i + 1, org: 'https://api.github.com/repos/acme/platform', ok: true, meta: { retry: 2 } }
+          : { id: i + 1, org: 'https://api.github.com/repos/acme/platform', ok: true }
+      )
+    ) + '\n';
+    const rH = mk({ mode: 'smart' }).process(hetero);
+    assert.ok(rH.rules.includes('json-table'));
+    assert.ok(rH.text.includes('const:'));
+    assert.ok(rH.text.includes('+{"meta":{"retry":2}}'));
+    assert.equal(mk({ mode: 'smart' }).process(rH.text, { allowRefold: true }).text, rH.text);
+
+    const wrapped = JSON.stringify({
+      apiVersion: 'v2',
+      data: {
+        items: Array.from({ length: 12 }, (_, i) => ({
+          id: i + 1,
+          project: 'com.acme.platform.core.runtime',
+          status: i === 2 ? 'degraded' : 'healthy'
+        }))
+      }
+    }) + '\n';
+    const rW = mk({ mode: 'smart' }).process(wrapped);
+    assert.ok(rW.rules.includes('json-table'));
+    assert.ok(rW.text.includes('<TSV below>'));
+    assert.equal(mk({ mode: 'smart' }).process(rW.text, { allowRefold: true }).text, rW.text);
+  });
+
+  await t.test('v1.4.0: experimental opt-in numeric-template (off by default, skips code/errors, idempotent)', () => {
+    const metrics = Array.from(
+      { length: 10 },
+      (_, i) => `worker=${String(i + 1).padStart(2, '0')} latency_ms=${(14 + i * 0.3).toFixed(1)} ops_sec=${9400 + i * 7}`
+    ).join('\n') + '\n';
+    const off = mk({ mode: 'smart' }).process(metrics);
+    assert.ok(!off.rules.includes('numeric-template'));
+
+    const onEng = mk({ mode: 'smart', rules: { enabled: ['numeric-template'] } });
+    const on = onEng.process(metrics);
+    assert.ok(on.rules.includes('numeric-template'));
+    assert.ok(on.text.includes('[numeric-template: 10 rows | # = varying cols]'));
+    assert.equal(onEng.process(on.text, { allowRefold: true }).text, on.text);
+
+    const codeLines = Array.from({ length: 8 }, (_, i) => `${10 + i}: const value = ${i * 10};`).join('\n') + '\n';
+    assert.ok(!onEng.process(codeLines).rules.includes('numeric-template'));
+  });
+
+  await t.test('v1.4.0: experimental opt-in cross-output-dedup (off by default, shell-only, skips MCP, protects errors)', () => {
+    const base = Array.from({ length: 24 }, (_, i) => `service line ${String(i + 1).padStart(2, '0')}: module_${i % 6} status healthy and synchronized`);
+    const run1 = [...base, 'ERROR initial warmup timeout on node_2'].join('\n') + '\n';
+    const run2 = [...base.slice(0, 22), 'updated line tick=2', 'ERROR second run timeout on node_3'].join('\n') + '\n';
+
+    const off = mk({ mode: 'smart' }).process(run1, { tool: 'shell', recentNs: 't1' });
+    assert.ok(!off.rules.includes('cross-output-dedup'));
+
+    const mem = new Map();
+    const hashLine = (l) => `h:${l}`;
+    const onEng = createEngine(
+      normalizeConfig({ mode: 'smart', rawCache: { enabled: false }, rules: { enabled: ['cross-output-dedup'] } }),
+      {
+        homeDir: '/home/dev',
+        hashLine,
+        loadRecentFingerprints: (ns) => mem.get(ns) || [],
+        saveRecentFingerprints: (ns, hashes) => {
+          const list = mem.get(ns) || [];
+          list.push({ ts: Date.now(), hashes });
+          mem.set(ns, list);
+        }
+      }
+    );
+    const r1 = onEng.process(run1, { tool: 'shell', recentNs: 'nsA' });
+    assert.ok(!r1.rules.includes('cross-output-dedup'));
+    const rMcp = onEng.process(run2, { tool: 'mcp_custom_search', recentNs: 'nsA' });
+    assert.ok(!rMcp.rules.includes('cross-output-dedup'));
+    const r2 = onEng.process(run2, { tool: 'shell', recentNs: 'nsA' });
+    assert.ok(r2.rules.includes('cross-output-dedup'));
+    assert.ok(r2.text.includes('repeated from recent shell output)'));
+    assert.ok(r2.text.includes('ERROR second run timeout on node_3'));
+    assert.equal(onEng.process(r2.text, { tool: 'shell', recentNs: 'nsA', allowRefold: true }).text, r2.text);
+  });
+
+  await t.test('v1.4.0: expanded error/warn patterns catch multi-ecosystem failures without false positives', () => {
+    const samples = [
+      '[E] failed to bind socket',
+      'npm ERR! code ERESOLVE',
+      'E/AudioFlinger: hardware init failed',
+      'ts=123 level=error msg="db down"',
+      '{"level":"fatal","msg":"oom"}',
+      'fatal: not a git repository',
+      'Caused by: java.io.IOException: broken pipe',
+      'make: *** [Makefile:12: all] Error 2',
+      'connect ECONNREFUSED 127.0.0.1:5432',
+      'Process exited with code 137',
+      'CrashLoopBackOff pod/api'
+    ];
+    for (const s of samples) {
+      const log = [
+        ...Array.from({ length: 70 }, (_, i) => `step ${i} ok`),
+        s,
+        ...Array.from({ length: 70 }, (_, i) => `step ${70 + i} ok`)
+      ].join('\n') + '\n';
+      const r = mk({ mode: 'smart', budgets: { maxLines: 90, maxChars: 6000 } }).process(log);
+      assert.ok(r.text.includes(`! L71: ${s}`), `expected error surfaced for "${s}", got:\n${r.text}`);
+    }
+
+    const benign = [
+      '{"errors":0,"warnings":[],"failed":false,"timeout":null}',
+      'Process exited with code 0',
+      'src/error_handler.ts compiled ok',
+      'test_error_recovery ... ok'
+    ];
+    const benignLog = [
+      ...Array.from({ length: 70 }, (_, i) => `step ${i} ok`),
+      ...benign,
+      ...Array.from({ length: 70 }, (_, i) => `step ${70 + i} ok`)
+    ].join('\n') + '\n';
+    const rBenign = mk({ mode: 'smart', budgets: { maxLines: 90, maxChars: 6000 } }).process(benignLog);
+    assert.ok(rBenign.text.includes('pattern scan: 0 error/warn hits'), rBenign.text);
+  });
+
+  await t.test('v1.4.0: custom user patterns (surface/error/warn/ignore, regex & ReDoS fail-open) and configurable anomaly limits', () => {
+    const log = [
+      ...Array.from({ length: 70 }, (_, i) => `step ${i} ok`),
+      'MY_CUSTOM_WARN: retry queue high',
+      'E|custom subsystem failed',
+      'ERROR known_harmless_noise',
+      'ERROR real_problem_here',
+      ...Array.from({ length: 70 }, (_, i) => `step ${70 + i} ok`)
+    ].join('\n') + '\n';
+
+    const r = mk({
+      mode: 'smart',
+      budgets: { maxLines: 90, maxChars: 6000 },
+      anomalies: { maxErrors: 5, maxSpikes: 0, maxRare: 0, maxSurface: 5, maxChars: 1600 },
+      patterns: {
+        surface: ['MY_CUSTOM_WARN', '/^E\\|/', '/([unclosed/', '/(a+)+$/'],
+        ignore: ['known_harmless_noise']
+      }
+    }).process(log);
+    assert.ok(r.text.includes('> L71: MY_CUSTOM_WARN: retry queue high'), r.text);
+    assert.ok(r.text.includes('> L72: E|custom subsystem failed'), r.text);
+    assert.ok(!r.text.includes('known_harmless_noise'), r.text);
+    assert.ok(r.text.includes('! L74: ERROR real_problem_here'), r.text);
+
+    const rZero = mk({
+      mode: 'smart',
+      budgets: { maxLines: 90, maxChars: 6000 },
+      anomalies: { maxChars: 0 }
+    }).process(log);
+    assert.ok(rZero.text.includes('pattern scan: 2 error hits'), rZero.text);
+    assert.ok(!rZero.text.includes('! L74:'), rZero.text);
   });
 });

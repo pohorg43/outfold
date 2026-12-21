@@ -223,16 +223,241 @@ function buildOmittedMiddleIndex(midLines, effLines, startLineOffset = 0) {
   return [];
 }
 
-// Broad multi-ecosystem diagnostic patterns (Kotlin `e:`/`w:`, Rust `error[E...]`, TS/CS/MSB/Clang/GCC,
-// Gradle/Xcode/Swift, pytest/jest/vitest/nextest/go/node:test, JVM/Python/Node/C++ crashes, logcat E/F/A).
-const OMITTED_ERROR_RE =
-  /^\s*(?:e:\s|(?:ERROR|FATAL|CRITICAL|SEVERE|PANIC)\b|(?:FAIL|FAILED|✖|✗|✘|--- FAIL:|not ok \d+)\b|(?:(?:\d{2}-\d{2}\s+)?(?:\d{2}:\d{2}:)?\d{2}\.\d{3}\s+(?:\d+\s+){0,2}[EFA](?:\/|\s)))|(?:^|\s)(?:error(?:\[[A-Z0-9]+\])?:|error\s+(?:TS|CS|MSB|LNK|C)\d+:|fatal error:|BUILD FAILED|FAILURE:)|\b(?:Traceback \(most recent call last\)|FATAL EXCEPTION|Unhandled(?:Promise)?Rejection|panicked at|Out of memory:|Segmentation fault|SIGSEGV|SIGABRT|(?:Assertion|Type|Reference|Syntax|ModuleNotFound|Import|Runtime|NullPointer|IllegalState|IllegalArgument)E(?:rror|xception))\b/;
+// Broad multi-ecosystem diagnostic patterns (Kotlin/CLI `e:`/`[E]`, Android logcat `E/Tag:`,
+// npm/pnpm/yarn `ERR!`, ISO/JSON/kv levels, Rust/TS/CS/MSB/Clang/GCC/CMake/Make/Ninja,
+// Gradle/JVM/Python/Node/C++ crashes & sanitizers, POSIX errno, network/K8s, non-zero exit codes).
+const OMITTED_ERROR_PATTERNS = [
+  /^\s*(?:[eE]:\s|[EF]\/[^\s:]{1,48}:|\[(?:E|e|ERR|ERROR|FATAL|CRIT|CRITICAL|FAIL|FAILED)\](?:\s|:|$)|(?:npm|pnpm|yarn)?\s*ERR!|(?:ERROR|FATAL|CRITICAL|SEVERE|PANIC|FAIL|FAILED|✖|✗|✘|--- FAIL:|not ok \d+)\b|(?:(?:\d{2}-\d{2}\s+)?(?:\d{2}:\d{2}:)?\d{2}\.\d{3}\s+(?:\d+\s+){0,2}[EFA](?:\/|\s)))/,
+  /(?:^|\s)(?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+\[?(?:ERROR|FATAL|CRITICAL|SEVERE|PANIC|ERR)\]?(?:\s|:)/,
+  /(?:^|\s)(?:level|lvl|severity)=(?:"|')?(?:error|err|fatal|critical|panic)(?:"|')?(?:\s|$)|"(?:level|severity)"\s*:\s*"(?:error|err|fatal|critical|panic)"/i,
+  /(?:^|\s)(?:error(?:\[[A-Z0-9]+\])?:|error\s+(?:TS|CS|MSB|LNK|C)\d+:|fatal(?:\s+error)?:|ld:\s+error:|CMake Error\b|make(?:\[\d+\])?:\s+\*\*\*|ninja:\s+build stopped|BUILD FAILED|FAILURE:|Caused by:)/,
+  /\b(?:undefined reference to|multiple definition of|unresolved external symbol|Cannot find module|Module not found|Failed to compile|Compilation failed)\b/,
+  /\b(?:Traceback \(most recent call last\)|FATAL EXCEPTION|Unhandled(?:Promise)?Rejection|panicked at|Out of memory:|OOMKilled|Segmentation fault|Bus error|Aborted \(core dumped\)|stack smashing detected|(?:Address|UndefinedBehavior|Thread)Sanitizer|SIGSEGV|SIGABRT|SIGBUS|SIGILL|SIGFPE|SIGKILL)\b/,
+  /\b(?:Assertion|Type|Reference|Syntax|ModuleNotFound|Import|Runtime|NullPointer|IllegalState|IllegalArgument|IO|EOF|OS|FileNotFound|Permission|Timeout|Value|Key|Index|Attribute|ZeroDivision|Overflow|Memory|Security|ClassNotFound|NoClassDefFound|NoSuchMethod|UnsupportedOperation|ConcurrentModification|OutOfMemory|StackOverflow)E(?:rror|xception)\b/,
+  /\b(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EADDRINUSE|EACCES|EPERM|ENOSPC|ENOMEM|EMFILE|EPIPE|CrashLoopBackOff|ImagePullBackOff|ErrImagePull|CreateContainerConfigError)\b/,
+  /(?:Permission denied|Operation not permitted|No such file or directory|Command not found|cannot open shared object|symbol lookup error|Exec format error|No space left on device|Read-only file system|Too many open files|connection refused|connection reset by peer|certificate verify failed|SSL handshake failed)/i,
+  /(?:exited with code|exit status|exit code|returned non-zero exit status)\s+[1-9]\d*\b/i
+];
 
-const OMITTED_WARN_RE =
-  /^\s*w:\s|(?:^|\s)(?:warning(?:\[[A-Z0-9]+\])?:|warning\s+(?:TS|CS|MSB)\d+:|WARN(?:ING)?\b)/;
+const OMITTED_WARN_PATTERNS = [
+  /^\s*(?:[wW]:\s|W\/[^\s:]{1,48}:|\[(?:W|w|WARN|WARNING)\](?:\s|:|$)|(?:npm|pnpm|yarn)?\s*WARN\b)/,
+  /(?:^|\s)(?:warning(?:\[[A-Z0-9]+\])?:|warning\s+(?:TS|CS|MSB)\d+:|WARN(?:ING)?\b|DeprecationWarning\b)/,
+  /(?:^|\s)(?:level|lvl|severity)=(?:"|')?(?:warn|warning)(?:"|')?(?:\s|$)|"(?:level|severity)"\s*:\s*"(?:warn|warning)"/i
+];
+
+function matchesOmittedError(line) {
+  for (let i = 0; i < OMITTED_ERROR_PATTERNS.length; i++) {
+    if (OMITTED_ERROR_PATTERNS[i].test(line)) return true;
+  }
+  return false;
+}
+
+function matchesOmittedWarn(line) {
+  for (let i = 0; i < OMITTED_WARN_PATTERNS.length; i++) {
+    if (OMITTED_WARN_PATTERNS[i].test(line)) return true;
+  }
+  return false;
+}
+
+const NESTED_QUANT_RE = /(?:\+|\*|\{\d+,?\d*\})\s*\)\s*(?:\+|\*|\{)/;
+
+export function compileUserPatterns(list = []) {
+  if (!Array.isArray(list) || !list.length) return [];
+  const out = [];
+  for (const raw of list) {
+    if (out.length >= 32) break;
+    const s = String(raw || '').trim();
+    if (!s || s.length > 200) continue;
+    const rm = s.match(/^\/(.+)\/([a-z]*)$/);
+    if (rm) {
+      const body = rm[1];
+      if (NESTED_QUANT_RE.test(body)) continue;
+      const flags = rm[2].replace(/[gy]/g, '');
+      try {
+        out.push({ type: 'regex', re: new RegExp(body, flags) });
+      } catch {}
+    } else {
+      out.push({ type: 'literal', needle: s.toLowerCase() });
+    }
+  }
+  return out;
+}
+
+function matchesCompiled(compiled, line, lowerLine) {
+  for (let i = 0; i < compiled.length; i++) {
+    const p = compiled[i];
+    if (p.type === 'literal') {
+      if (lowerLine.includes(p.needle)) return true;
+    } else if (p.re.test(line)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const ENCLOSING_HDR_RE =
   /^(?:> Task \S+|={3,}\s*\S|#{1,4}\s+\S|──+\s*\S|diff --git |Running\s+\S|FAIL\s+\S)/;
+
+const ZERO_JSON_DIAG_RE =
+  /"(?:errors?|exceptions?|warnings?|failed|failures?|timeout)"\s*:\s*(?:null|false|0|""|\[\]|\{\})/gi;
+
+const PASSING_TEST_OK_RE =
+  /^\s*(?:test[\w.-]*|runTest)(?:\s+\([^()]*\))?\s+\.\.\.\s+ok\s*$/;
+
+const NUM_TOKEN_RE =
+  /[+-]?(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
+
+const DIVIDER_ONLY_RE = /^\s*[-=_*─═]{4,}\s*$/;
+
+const OUTFOLD_SYNTHETIC_LINE_RE =
+  /^(?:\s*\.\.\.\s*\(|\[(?:NDJSON|JSON|XML|prefix|csv-dict|tsv-dict|git-log|logcat|iso-log|syslog|access-log|numeric-template|ls:|diff-budget|full output|full raw|partial raw|raw cache|\$[PUSVC]))/;
+
+const PREFIX_GROUP_HDR_RE = /^\[prefix \((\d+) lines\) \| (.+)\]$/;
+
+const LEADING_TS_RE =
+  /^(?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+/;
+
+function stripZeroJsonDiagFields(line) {
+  if (!line || !line.includes(':')) return line;
+  return line.replace(ZERO_JSON_DIAG_RE, (m) => ' '.repeat(m.length));
+}
+
+function extractNumericShape(line, maxNums = 8) {
+  if (!line || line.length > 512 || !/\d/.test(line)) return null;
+  const nums = [];
+  const parts = [];
+  let prev = 0;
+  NUM_TOKEN_RE.lastIndex = 0;
+  let m;
+  while ((m = NUM_TOKEN_RE.exec(line)) !== null) {
+    if (nums.length >= maxNums) return null;
+    let start = m.index;
+    const tok = m[0];
+    if ((tok[0] === '+' || tok[0] === '-') && start > 0 && /[A-Za-z0-9._]/.test(line[start - 1])) {
+      start += 1;
+    }
+    const val = line.slice(start, m.index + tok.length);
+    if (val.startsWith('0x') || val.startsWith('0X') || val.startsWith('+0x') || val.startsWith('-0x')) return null;
+    parts.push(line.slice(prev, start));
+    nums.push(val);
+    prev = m.index + tok.length;
+  }
+  if (nums.length === 0) return null;
+  parts.push(line.slice(prev));
+  return { shape: parts.join('#'), nums };
+}
+
+function findNumericOutliers(midLines) {
+  if (!midLines || midLines.length < 16) return [];
+  const groups = new Map();
+  let prefixRemain = 0;
+  let activePrefix = '';
+  for (let i = 0; i < midLines.length; i++) {
+    const raw = midLines[i];
+    if (!raw) continue;
+    const pm = raw.match(PREFIX_GROUP_HDR_RE);
+    if (pm) {
+      prefixRemain = Number(pm[1]) || 0;
+      activePrefix = pm[2];
+      continue;
+    }
+    let effective = raw;
+    if (prefixRemain > 0) {
+      prefixRemain--;
+      if (raw.startsWith('  ')) effective = activePrefix + raw.slice(2);
+    }
+    if (OUTFOLD_SYNTHETIC_LINE_RE.test(effective)) continue;
+    effective = effective.trimStart().replace(LEADING_TS_RE, '');
+    const ext = extractNumericShape(effective, 8);
+    if (!ext) continue;
+    let g = groups.get(ext.shape);
+    if (!g) {
+      g = [];
+      groups.set(ext.shape, g);
+    }
+    g.push({ i, nums: ext.nums });
+  }
+  const scores = new Map();
+  for (const g of groups.values()) {
+    const n = g.length;
+    if (n < 12) continue;
+    const cols = g[0].nums.length;
+    for (let k = 0; k < cols; k++) {
+      const vals = [];
+      let valid = true;
+      for (let r = 0; r < n; r++) {
+        const v = Number(g[r].nums[k]);
+        if (!Number.isFinite(v)) {
+          valid = false;
+          break;
+        }
+        vals.push(v);
+      }
+      if (!valid) continue;
+      const sorted = [...vals].sort((a, b) => a - b);
+      const q1 = sorted[Math.floor(n / 4)];
+      const q3 = sorted[Math.floor((3 * n) / 4)];
+      const iqr = q3 - q1;
+      if (iqr === 0) {
+        let devCount = 0;
+        for (let r = 0; r < n; r++) {
+          if (vals[r] !== q1) devCount++;
+        }
+        if (devCount === 0 || devCount > Math.max(2, Math.floor(n * 0.15))) continue;
+        for (let r = 0; r < n; r++) {
+          if (vals[r] !== q1) {
+            const idx = g[r].i;
+            const cur = scores.get(idx) || 0;
+            if (4 > cur) scores.set(idx, 4);
+          }
+        }
+      } else {
+        for (let r = 0; r < n; r++) {
+          const v = vals[r];
+          const diff = Math.max(q1 - v, v - q3);
+          if (diff > 3 * iqr) {
+            const score = diff / iqr;
+            const idx = g[r].i;
+            const cur = scores.get(idx) || 0;
+            if (score > cur) scores.set(idx, score);
+          }
+        }
+      }
+    }
+  }
+  return [...scores.entries()].sort((a, b) => b[1] - a[1]).map(([idx]) => idx);
+}
+
+const TSV_HDR_MARKER_RE = /^\[(?:NDJSON|JSON[^\n\]]*|XML[^\n\]]*) -> TSV:/;
+
+function findRareLines(midLines) {
+  if (!midLines || midLines.length < 16) return [];
+  const shapes = new Array(midLines.length);
+  const freqs = new Map();
+  for (let i = 0; i < midLines.length; i++) {
+    const raw = midLines[i];
+    if (
+      !raw ||
+      raw.length < 6 ||
+      DIVIDER_ONLY_RE.test(raw) ||
+      OUTFOLD_SYNTHETIC_LINE_RE.test(raw) ||
+      (i > 0 && TSV_HDR_MARKER_RE.test(midLines[i - 1]))
+    ) {
+      shapes[i] = '';
+      continue;
+    }
+    const s = raw.slice(0, 120).toLowerCase().replace(/\d+/g, '#').trim();
+    shapes[i] = s;
+    if (s.length >= 6) freqs.set(s, (freqs.get(s) || 0) + 1);
+  }
+  if (freqs.size * 2 > midLines.length) return [];
+  const rare = [];
+  for (let i = 0; i < midLines.length; i++) {
+    const s = shapes[i];
+    if (s.length >= 6 && (freqs.get(s) || 0) <= 2) rare.push(i);
+  }
+  return rare;
+}
 
 function appendOmittedSummaryNote(marker, note) {
   if (!note) return marker;
@@ -240,38 +465,51 @@ function appendOmittedSummaryNote(marker, note) {
 }
 
 /**
- * Scans omitted middle lines for diagnostic errors/warnings.
- * - If errors are found, surfaces up to 3 compact error windows (nearest enclosing header + ±1 context line)
- *   within a strict character cap so buried failures survive even >400-line / >24KB middle folds.
- * - If none match, annotates honestly (`no error/warning patterns matched`) so models avoid blind raw-cache reads
- *   without making false guarantees on exotic custom formats.
+ * Scans omitted middle lines for diagnostic errors/warnings, numeric outliers, and rare rows.
+ * - Surfaces up to 3 compact error windows (nearest enclosing header + preceding clue + ±1 context).
+ * - When budget remains, also surfaces up to 2 numeric IQR spikes and 2 rare rows.
+ * - If none match, annotates honestly (`pattern scan: 0 error/warn hits`).
  */
-function summarizeAndSurfaceOmitted(midLines, startLineOffset, { isTable = false, maxSurfaceChars = 900 } = {}) {
+function summarizeAndSurfaceOmitted(midLines, startLineOffset, { isTable = false, anomalies = {}, patterns = {} } = {}) {
   if (isTable || !midLines || midLines.length < 4) return { note: '', surfaced: [] };
 
+  const maxErrors = Math.max(0, Number(anomalies?.maxErrors ?? 5));
+  const maxSpikes = Math.max(0, Number(anomalies?.maxSpikes ?? 3));
+  const maxRare = Math.max(0, Number(anomalies?.maxRare ?? 3));
+  const maxSurface = Math.max(0, Number(anomalies?.maxSurface ?? 5));
+  const maxSurfaceChars = Math.max(0, Number(anomalies?.maxChars ?? 1600));
+
+  const userErrors = compileUserPatterns(patterns?.error);
+  const userWarns = compileUserPatterns(patterns?.warn);
+  const userSurface = compileUserPatterns(patterns?.surface);
+  const userIgnore = compileUserPatterns(patterns?.ignore);
+
   const errIdxs = [];
+  const surfaceIdxs = [];
   let warnCount = 0;
   for (let i = 0; i < midLines.length; i++) {
     const l = midLines[i];
     if (!l || l.length < 4) continue;
-    if (OMITTED_ERROR_RE.test(l)) {
+    if (PASSING_TEST_OK_RE.test(l)) continue;
+    const lower = userIgnore.length || userErrors.length || userWarns.length || userSurface.length ? l.toLowerCase() : '';
+    if (userIgnore.length && matchesCompiled(userIgnore, l, lower)) continue;
+    const scan = stripZeroJsonDiagFields(l);
+    if (matchesOmittedError(scan) || (userErrors.length && matchesCompiled(userErrors, l, lower))) {
       errIdxs.push(i);
-    } else if (OMITTED_WARN_RE.test(l)) {
+    } else if (matchesOmittedWarn(scan) || (userWarns.length && matchesCompiled(userWarns, l, lower))) {
       warnCount++;
     }
-  }
-
-  if (errIdxs.length === 0) {
-    const note =
-      warnCount > 0
-        ? `pattern scan: 0 error hits, ${warnCount} warn hit${warnCount === 1 ? '' : 's'}`
-        : 'pattern scan: 0 error/warn hits';
-    return { note, surfaced: [] };
+    if (userSurface.length && matchesCompiled(userSurface, l, lower)) {
+      surfaceIdxs.push(i);
+    }
   }
 
   const surfaced = [];
   let usedChars = 0;
   let surfacedBlocks = 0;
+  let surfacedCustom = 0;
+  let surfacedSpikes = 0;
+  let surfacedRare = 0;
   const emitted = new Set();
 
   const pushLine = (idx, prefix = '  │ ') => {
@@ -287,38 +525,90 @@ function summarizeAndSurfaceOmitted(midLines, startLineOffset, { isTable = false
     return true;
   };
 
-  // Pick up to 3 distinct error clusters (skip lines already covered within 4 lines of previous cluster)
-  let lastClusterIdx = -10;
-  for (const idx of errIdxs) {
-    if (idx - lastClusterIdx <= 4) continue;
-    if (surfacedBlocks >= 3 || usedChars >= maxSurfaceChars - 60) break;
-    lastClusterIdx = idx;
+  if (maxSurfaceChars > 0) {
+    // 1. Error clusters
+    let lastClusterIdx = -10;
+    for (const idx of errIdxs) {
+      if (idx - lastClusterIdx <= 4) continue;
+      if (surfacedBlocks >= maxErrors || usedChars >= maxSurfaceChars - 60) break;
+      lastClusterIdx = idx;
 
-    // Nearest enclosing section/task header within 40 lines above
-    for (let h = idx - 1; h >= Math.max(0, idx - 40); h--) {
-      if (ENCLOSING_HDR_RE.test(midLines[h])) {
-        pushLine(h, '  ┌ ');
-        break;
+      for (let h = idx - 1; h >= Math.max(0, idx - 40); h--) {
+        if (ENCLOSING_HDR_RE.test(midLines[h])) {
+          pushLine(h, '  ┌ ');
+          break;
+        }
+      }
+      if (
+        idx > 0 &&
+        midLines[idx - 1].trim() &&
+        !OUTFOLD_SYNTHETIC_LINE_RE.test(midLines[idx - 1]) &&
+        !(userIgnore.length && matchesCompiled(userIgnore, midLines[idx - 1], midLines[idx - 1].toLowerCase()))
+      ) {
+        pushLine(idx - 1, '  │ ');
+      }
+      if (pushLine(idx, '  ! ')) {
+        surfacedBlocks++;
+        if (
+          idx + 1 < midLines.length &&
+          midLines[idx + 1].trim() &&
+          midLines[idx + 1].length <= 180 &&
+          !OUTFOLD_SYNTHETIC_LINE_RE.test(midLines[idx + 1]) &&
+          !(userIgnore.length && matchesCompiled(userIgnore, midLines[idx + 1], midLines[idx + 1].toLowerCase()))
+        ) {
+          pushLine(idx + 1, '  │ ');
+        }
       }
     }
-    if (idx > 0 && midLines[idx - 1].trim() && midLines[idx - 1].length <= 160) {
-      pushLine(idx - 1, '  │ ');
+
+    // 2. Custom `patterns.surface` hits
+    if (maxSurface > 0 && surfaceIdxs.length > 0 && usedChars < maxSurfaceChars - 60) {
+      for (const idx of surfaceIdxs) {
+        if (surfacedCustom >= maxSurface || usedChars >= maxSurfaceChars - 60) break;
+        if (pushLine(idx, '  > ')) surfacedCustom++;
+      }
     }
-    if (pushLine(idx, '  ! ')) {
-      surfacedBlocks++;
-      if (idx + 1 < midLines.length && midLines[idx + 1].trim() && midLines[idx + 1].length <= 180) {
-        pushLine(idx + 1, '  │ ');
+
+    // 3. Numeric IQR spikes
+    if (maxSpikes > 0 && usedChars < maxSurfaceChars - 80) {
+      const spikes = findNumericOutliers(midLines);
+      for (const idx of spikes) {
+        if (surfacedSpikes >= maxSpikes || usedChars >= maxSurfaceChars - 60) break;
+        if (pushLine(idx, '  ~ ')) surfacedSpikes++;
+      }
+    }
+
+    // 4. Rare rows
+    if (maxRare > 0 && usedChars < maxSurfaceChars - 80) {
+      const rare = findRareLines(midLines);
+      for (const idx of rare) {
+        if (surfacedRare >= maxRare || usedChars >= maxSurfaceChars - 60) break;
+        if (pushLine(idx, '  * ')) surfacedRare++;
       }
     }
   }
 
-  const errPart = `${errIdxs.length} error hit${errIdxs.length === 1 ? '' : 's'}`;
-  const surfPart = surfacedBlocks > 0 ? ` (surfaced ${surfacedBlocks})` : '';
-  const warnPart = warnCount > 0 ? `, ${warnCount} warn hit${warnCount === 1 ? '' : 's'}` : '';
-  return { note: `pattern scan: ${errPart}${surfPart}${warnPart}`, surfaced };
+  const parts = [];
+  if (errIdxs.length === 0) {
+    parts.push(
+      warnCount > 0
+        ? `0 error hits, ${warnCount} warn hit${warnCount === 1 ? '' : 's'}`
+        : '0 error/warn hits'
+    );
+  } else {
+    const errPart = `${errIdxs.length} error hit${errIdxs.length === 1 ? '' : 's'}`;
+    const surfPart = surfacedBlocks > 0 ? ` (surfaced ${surfacedBlocks})` : '';
+    parts.push(`${errPart}${surfPart}`);
+    if (warnCount > 0) parts.push(`${warnCount} warn hit${warnCount === 1 ? '' : 's'}`);
+  }
+  if (surfacedCustom > 0) parts.push(`${surfacedCustom} custom`);
+  if (surfacedSpikes > 0) parts.push(`${surfacedSpikes} spike`);
+  if (surfacedRare > 0) parts.push(`${surfacedRare} rare`);
+
+  return { note: `pattern scan: ${parts.join(', ')}`, surfaced };
 }
 
-export function foldMiddleToBudget(effLines, rules, { maxLines = 220, maxChars = 9200, makeMarker, isTable = false }) {
+export function foldMiddleToBudget(effLines, rules, { maxLines = 220, maxChars = 9200, makeMarker, isTable = false, anomalies = {}, patterns = {} }) {
   let totalChars = 0;
   for (let i = 0; i < effLines.length; i++) totalChars += effLines[i].length + 1;
 
@@ -335,7 +625,7 @@ export function foldMiddleToBudget(effLines, rules, { maxLines = 220, maxChars =
     const stdTail = effLines.slice(-stdTailCount);
     const stdMid = effLines.slice(stdHeadCount, effLines.length - stdTailCount);
     const stdIdx = buildOmittedMiddleIndex(stdMid, effLines, stdHeadCount);
-    const sig = stdIdx.length === 0 ? summarizeAndSurfaceOmitted(stdMid, stdHeadCount, { isTable }) : { note: '', surfaced: [] };
+    const sig = stdIdx.length === 0 ? summarizeAndSurfaceOmitted(stdMid, stdHeadCount, { isTable, anomalies, patterns }) : { note: '', surfaced: [] };
     const stdMarker = appendOmittedSummaryNote(
       appendRtkRecallNote(makeMarker(effLines.length - stdHeadCount - stdTailCount), stdMid),
       sig.note
@@ -353,7 +643,13 @@ export function foldMiddleToBudget(effLines, rules, { maxLines = 220, maxChars =
 
   // Adaptive character-budget fit: pack maximum complete head (~55%) + tail (~45%) lines within maxChars
   // Reserve room for omitted-middle index / surfaced error windows
-  const approxIdxReserve = isTable ? 0 : effLines.length >= 40 ? 960 : 320;
+  const surfaceCap = Math.max(0, Number(anomalies?.maxChars ?? 1600));
+  const approxIdxReserve =
+    isTable || surfaceCap === 0
+      ? 0
+      : effLines.length >= 40
+        ? Math.min(surfaceCap + 80, Math.floor(maxChars * 0.25))
+        : Math.min(320, surfaceCap);
   const innerBudget = Math.max(1200, maxChars - 220 - approxIdxReserve);
   const tailBudgetTarget = Math.floor(innerBudget * 0.44);
   const maxHeadCap = Math.min(stdHeadCount, Math.ceil(effLines.length * 0.55));
@@ -398,7 +694,7 @@ export function foldMiddleToBudget(effLines, rules, { maxLines = 220, maxChars =
   const omitted = effLines.length - headCount - tailCount;
   const midSlice = effLines.slice(headCount, effLines.length - tailCount);
   const idxLines = buildOmittedMiddleIndex(midSlice, effLines, headCount);
-  const sig = idxLines.length === 0 ? summarizeAndSurfaceOmitted(midSlice, headCount, { isTable }) : { note: '', surfaced: [] };
+  const sig = idxLines.length === 0 ? summarizeAndSurfaceOmitted(midSlice, headCount, { isTable, anomalies, patterns }) : { note: '', surfaced: [] };
   return [
     ...effLines.slice(0, headCount),
     appendOmittedSummaryNote(appendRtkRecallNote(makeMarker(omitted), midSlice), sig.note),
