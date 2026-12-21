@@ -4,7 +4,7 @@
 
 > **Русская версия:** [README.ru.md](./README.ru.md) · **Architecture:** [ARCHITECTURE.md](./ARCHITECTURE.md)
 
-Deterministic, zero-build **tool-output compressor** for AI coding agents (**Antigravity**, **OpenCode 1.x & 2.x**, **Pi**, **Claude Code**, **DeepSeek Harness**, and universal CLI) — pure modular Node.js ESM (`>= 18`), 100% offline runtime, shared runtime + thin 30-line host delegates, unified alternate-screen TUI, and a modular lossless & smart compression pipeline.
+Deterministic, zero-build **tool-output compressor** for AI coding agents (**Antigravity**, **OpenCode 1.x & 2.x**, **Pi**, **Claude Code**, **DeepSeek Harness**, **Codex**, and universal CLI) — pure modular Node.js ESM (`>= 18`), 100% offline runtime, shared runtime + thin 30-line host delegates, unified alternate-screen TUI, and a modular lossless & smart compression pipeline.
 
 ## Why outfold? (vs RTK & tokf)
 
@@ -19,7 +19,7 @@ Deterministic, zero-build **tool-output compressor** for AI coding agents (**Ant
 | Strict reversible `lossless` mode (`richness = 1.0`) | **Yes** | No | No |
 | CI-enforced invariants (determinism, idempotency, buried errors, diff/JSON safety) | **Yes** | Partial | Per-filter |
 | Built-in cascade with RTK (auto-bypasses lossy RTK rewrites like `find`/`diff`/`grep`) | **Yes** | — | Manual |
-| Multi-agent out of the box (Antigravity, OpenCode, Pi, Claude Code, DeepSeek Harness, CLI) | **Yes** | Mostly Claude/CLI | Mostly Claude/CLI |
+| Multi-agent out of the box (Antigravity, OpenCode, Pi, Claude Code, DeepSeek Harness, Codex, CLI) | **Yes** | Mostly Claude/CLI | Mostly Claude/CLI |
 | Zero-build pure Node.js ESM (no Rust binary / native deps) | **Yes** | Rust binary | Rust binary |
 
 > **Already using RTK?** Keep it. `outfold` runs an optional `rtk → outfold` cascade: RTK handles the commands it compresses cleanly (`git status`, `docker ps`, `kubectl`), while `outfold` takes over commands where RTK drops detail (`find`, `grep`/`rg`, `git diff`, `ls -la`, `cat`, `curl`) and folds everything RTK doesn't cover.

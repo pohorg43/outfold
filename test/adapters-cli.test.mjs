@@ -28,6 +28,7 @@ test('Thin adapters (agy, opencode, pi, claude) lifecycle and scriptable CLI com
     PI_CODING_AGENT_DIR: path.join(fakeHome, '.pi', 'agent'),
     CLAUDE_CONFIG_DIR: path.join(fakeHome, '.claude'),
     DSH_HOME: path.join(fakeHome, '.dsh'),
+    CODEX_HOME: path.join(fakeHome, '.codex'),
     RTK_BIN: ''
   };
   fs.mkdirSync(path.join(fakeHome, '.gemini'), { recursive: true });
@@ -35,6 +36,11 @@ test('Thin adapters (agy, opencode, pi, claude) lifecycle and scriptable CLI com
   fs.mkdirSync(env.PI_CODING_AGENT_DIR, { recursive: true });
   fs.mkdirSync(env.CLAUDE_CONFIG_DIR, { recursive: true });
   fs.mkdirSync(env.DSH_HOME, { recursive: true });
+  fs.mkdirSync(env.CODEX_HOME, { recursive: true });
+  fs.writeFileSync(
+    path.join(env.CODEX_HOME, 'hooks.json'),
+    JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'apply_patch', hooks: [{ type: 'command', command: 'echo foreign' }] }] } }, null, 2)
+  );
   fs.writeFileSync(
     path.join(env.DSH_HOME, 'cordis.patch.yml'),
     "- insert:\n    - id: custom-plugin\n      name: '@example/custom'\n",
@@ -53,7 +59,7 @@ test('Thin adapters (agy, opencode, pi, claude) lifecycle and scriptable CLI com
       assert.equal(fs.existsSync(dry.runtimeDir), false);
 
       const res = cmdInit({ yes: true, env });
-      assert.deepEqual(res.hosts.sort(), ['agy', 'claude', 'dsh', 'opencode', 'pi']);
+      assert.deepEqual(res.hosts.sort(), ['agy', 'claude', 'codex', 'dsh', 'opencode', 'pi']);
       assert.equal(fs.existsSync(path.join(res.runtimeDir, 'src', 'core', 'engine.mjs')), true);
 
       const doc = cmdDoctor(env);
@@ -116,6 +122,67 @@ test('Thin adapters (agy, opencode, pi, claude) lifecycle and scriptable CLI com
         if (prevEnv.OUTFOLD_HOME === undefined) delete process.env.OUTFOLD_HOME; else process.env.OUTFOLD_HOME = prevEnv.OUTFOLD_HOME;
         if (prevEnv.OUTFOLD_CONFIG_DIR === undefined) delete process.env.OUTFOLD_CONFIG_DIR; else process.env.OUTFOLD_CONFIG_DIR = prevEnv.OUTFOLD_CONFIG_DIR;
       }
+    });
+
+    await t.test('Codex hook preserves foreign hooks in hooks.json, rewrites Bash with Codex schema, executes cleanly in OS shell, and fails open with empty stdout', () => {
+      const codexState = detectAllHosts(env).find((h) => h.adapter.id === 'codex').state;
+      assert.equal(codexState.installed, true);
+      const hooksJson = JSON.parse(fs.readFileSync(codexState.hooksFile, 'utf8'));
+      assert.equal(hooksJson.hooks.PreToolUse.length, 2);
+      assert.equal(hooksJson.hooks.PreToolUse[0].matcher, 'apply_patch');
+
+      const emitCodex = path.join(tmp, 'emit-codex.mjs');
+      fs.writeFileSync(emitCodex, "process.stdout.write('dup_codex_line_12345\\n'.repeat(6));\n");
+      const out = spawnSync(process.execPath, [codexState.hookFile], {
+        input: JSON.stringify({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Bash',
+          tool_input: { command: `node "${emitCodex.replace(/\\/g, '/')}"` }
+        }),
+        encoding: 'utf8',
+        env
+      });
+      assert.equal(out.status, 0, out.stderr);
+      const parsed = JSON.parse(out.stdout);
+      assert.equal(parsed.hookSpecificOutput.hookEventName, 'PreToolUse');
+      assert.equal(parsed.hookSpecificOutput.permissionDecision, 'allow');
+      const wrappedCmd = parsed.hookSpecificOutput.updatedInput.command;
+      assert.ok(wrappedCmd.includes('_exec-job'), wrappedCmd);
+
+      // Execute the rewritten command in the real OS shell
+      if (process.platform === 'win32') {
+        const psRun = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', wrappedCmd], { encoding: 'utf8', env });
+        assert.equal(psRun.status, 0, psRun.stderr);
+        assert.ok(psRun.stdout.includes('×5 more identical lines'), psRun.stdout);
+      } else {
+        const shRun = spawnSync('/bin/sh', ['-c', wrappedCmd], { encoding: 'utf8', env });
+        assert.equal(shRun.status, 0, shRun.stderr);
+        assert.ok(shRun.stdout.includes('×5 more identical lines'), shRun.stdout);
+      }
+
+      // Trivial passthrough -> MUST emit empty stdout (no unsupported allow without updatedInput)
+      const passRes = spawnSync(process.execPath, [codexState.hookFile], {
+        input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'echo hi' } }),
+        encoding: 'utf8',
+        env
+      });
+      assert.equal(passRes.status, 0, passRes.stderr);
+      assert.equal(passRes.stdout.trim(), '');
+
+      // Fail-open on missing runtime -> MUST exit 0 with empty stdout
+      const brokenCodex = path.join(tmp, 'broken-codex-hook.mjs');
+      const brokenSrc = fs.readFileSync(codexState.hookFile, 'utf8').replaceAll(
+        pathToFileURL(path.join(env.OUTFOLD_HOME, 'runtime')).href,
+        pathToFileURL(path.join(tmp, 'missing-runtime')).href
+      );
+      fs.writeFileSync(brokenCodex, brokenSrc);
+      const brokenRes = spawnSync(process.execPath, [brokenCodex], {
+        input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'git status' } }),
+        encoding: 'utf8',
+        env
+      });
+      assert.equal(brokenRes.status, 0, brokenRes.stderr);
+      assert.equal(brokenRes.stdout.trim(), '');
     });
 
     await t.test('DeepSeek Harness delegate filters bash via tools/post-execute, protects read/str_replace_editor/PTC/value, and preserves user cordis.patch.yml', async () => {
@@ -289,6 +356,9 @@ test('Thin adapters (agy, opencode, pi, claude) lifecycle and scriptable CLI com
       const dshPatchAfter = fs.readFileSync(path.join(env.DSH_HOME, 'cordis.patch.yml'), 'utf8');
       assert.ok(dshPatchAfter.includes('id: custom-plugin'));
       assert.ok(!dshPatchAfter.includes('id: outfold'));
+      const codexAfter = JSON.parse(fs.readFileSync(path.join(env.CODEX_HOME, 'hooks.json'), 'utf8'));
+      assert.equal(codexAfter.hooks.PreToolUse.length, 1);
+      assert.equal(codexAfter.hooks.PreToolUse[0].matcher, 'apply_patch');
     });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
