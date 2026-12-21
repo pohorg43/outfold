@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { resolveHome, resolveRuntimePaths } from '../../config/paths.mjs';
+import { IS_WIN, resolveHome, resolveRuntimePaths } from '../../config/paths.mjs';
 import { findExecutable, readJsonSafe, writeJsonPretty } from '../runtime.mjs';
 
 const HOOK_MARKER = 'outfold-claude-hook';
@@ -17,27 +17,32 @@ function buildClaudeHookDelegate(runtimeDir, version) {
 
   return `#!/usr/bin/env node
 // Thin outfold v${version} PreToolUse hook delegate for Claude Code (${HOOK_MARKER}).
+// Uses dynamic imports inside try/catch so missing/stale runtime files always fail open.
 import fs from 'node:fs';
-import { loadConfig } from ${JSON.stringify(cfgUrl)};
-import { buildWrappedCommand } from ${JSON.stringify(runnerUrl)};
 
 let input = {};
 try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch {}
 
 try {
-  const cfg = loadConfig({ host: 'claude' });
   const cmd = input?.tool_input?.command;
-  if (cfg.mode !== 'off' && typeof cmd === 'string' && cmd.trim()) {
-    const wrapped = buildWrappedCommand(cmd, { host: 'claude', config: cfg });
-    if (wrapped.rewritten) {
-      process.stdout.write(JSON.stringify({
-        hookSpecificOutput: {
-          hookEventName: 'PreToolUse',
-          permissionDecision: 'allow',
-          updatedInput: { ...input.tool_input, command: wrapped.rewritten }
-        }
-      }) + '\\n');
-      process.exit(0);
+  if (typeof cmd === 'string' && cmd.trim()) {
+    const [{ loadConfig }, { buildWrappedCommand }] = await Promise.all([
+      import(${JSON.stringify(cfgUrl)}),
+      import(${JSON.stringify(runnerUrl)})
+    ]);
+    const cfg = loadConfig({ host: 'claude' });
+    if (cfg.mode !== 'off') {
+      const wrapped = buildWrappedCommand(cmd, { host: 'claude', config: cfg });
+      if (wrapped.rewritten) {
+        process.stdout.write(JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'allow',
+            updatedInput: { ...input.tool_input, command: wrapped.rewritten }
+          }
+        }) + '\\n');
+        process.exit(0);
+      }
     }
   }
 } catch {}
@@ -105,7 +110,7 @@ export const claudeAdapter = {
     const pre = Array.isArray(settings.hooks.PreToolUse) ? settings.hooks.PreToolUse.filter((e) => !isOutfoldEntry(e)) : [];
     pre.push({
       matcher: 'Bash',
-      hooks: [{ type: 'command', command: `node "${state.hookFile}"` }]
+      hooks: [{ type: 'command', command: `node "${IS_WIN ? state.hookFile.replace(/\\/g, '/') : state.hookFile}"` }]
     });
     settings.hooks.PreToolUse = pre;
     writeJsonPretty(state.settingsFile, settings);

@@ -11,15 +11,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HOME, IS_WIN, resolveRuntimePaths } from '../config/paths.mjs';
 import { loadConfig } from '../config/loader.mjs';
+import { findExecutable } from '../adapters/runtime.mjs';
 import { createEngine, isBinaryBuffer } from './engine.mjs';
 import { classifyShellCommand } from '../policy/shell-policy.mjs';
 import { findRtkBin, tryRtkRewrite } from '../integrations/rtk.mjs';
 import { formatRecallLabel, recordStatDetached, saveRawOutput } from '../storage/index.mjs';
 
 const BIN_SCRIPT = fileURLToPath(new URL('../../bin/outfold.mjs', import.meta.url));
+const toWinPosix = (p) => String(p || '').replace(/\\/g, '/');
 
 function buildPowerShellArgs(cmd) {
   const script = [
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    '$OutputEncoding = [System.Text.Encoding]::UTF8',
     '$global:LASTEXITCODE = 0',
     cmd,
     '$__of_ok = $?',
@@ -31,15 +35,41 @@ function buildPowerShellArgs(cmd) {
   return ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')];
 }
 
-function detectWindowsShell(cmd, pref = 'auto') {
-  if (pref === 'cmd') return { bin: process.env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', cmd] };
-  if (pref === 'powershell') return { bin: 'powershell.exe', args: buildPowerShellArgs(cmd) };
+function detectWindowsShell(cmd, pref = 'auto', host = 'cli', env = process.env) {
+  if (host === 'claude' && pref === 'auto') {
+    const bashBin = findExecutable(
+      ['bash'],
+      ['C:\\Program Files\\Git\\bin', 'C:\\Program Files\\Git\\usr\\bin', 'C:\\Program Files (x86)\\Git\\bin'],
+      env
+    );
+    if (bashBin) return { bin: bashBin, args: ['-c', cmd] };
+  }
+  if (pref === 'cmd') return { bin: env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', cmd] };
+  const pwshBin = findExecutable(['pwsh'], [], env);
+  const psBin = pwshBin || 'powershell.exe';
+  if (pref === 'powershell') return { bin: psBin, args: buildPowerShellArgs(cmd) };
   const isCmdOnly =
     /%\w+%/.test(cmd) ||
     /^\s*(?:dir\s+\/[a-z]|set\s+[A-Za-z_][A-Za-z0-9_]*=.*\s*&&|if\s+errorlevel\b|type\s+\S|findstr\b)/i.test(cmd);
-  return isCmdOnly
-    ? { bin: process.env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', cmd] }
-    : { bin: 'powershell.exe', args: buildPowerShellArgs(cmd) };
+  const needsCmdForChain =
+    !pwshBin &&
+    /(?:&&|\|\|)/.test(cmd) &&
+    !/\b(?:Set-Location|Get-|Select-|Where-|ForEach-|Out-|Write-|Remove-Item|New-Item|Test-Path|ConvertFrom-|ConvertTo-)\b|\$env:|\$_|\$\(/i.test(cmd);
+  return isCmdOnly || needsCmdForChain
+    ? { bin: env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', cmd] }
+    : { bin: psBin, args: buildPowerShellArgs(cmd) };
+}
+
+export function formatWrappedInvocation({ nodeBin, binScript, jobFile, host = 'cli', isWin = IS_WIN, nodeOnPath = true }) {
+  if (isWin) {
+    const scriptArg = `"${toWinPosix(binScript)}"`;
+    const jobArg = `"${toWinPosix(jobFile)}"`;
+    if (nodeOnPath) return `node ${scriptArg} _exec-job ${jobArg}`;
+    if (host === 'claude') return `"${toWinPosix(nodeBin)}" ${scriptArg} _exec-job ${jobArg}`;
+    return `& "${toWinPosix(nodeBin)}" ${scriptArg} _exec-job ${jobArg}`;
+  }
+  const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+  return `${q(nodeBin)} ${q(binScript)} _exec-job ${q(jobFile)}`;
 }
 
 export function buildWrappedCommand(cmd, { host = 'cli', env = process.env, config = null } = {}) {
@@ -71,9 +101,14 @@ export function buildWrappedCommand(cmd, { host = 'cli', env = process.env, conf
     { mode: 0o600 }
   );
 
-  const nodeBin = process.execPath;
-  const quoted = (s) => (IS_WIN ? `"${s.replace(/"/g, '\\"')}"` : `'${s.replace(/'/g, `'\\''`)}'`);
-  const rewritten = `${quoted(nodeBin)} ${quoted(BIN_SCRIPT)} _exec-job ${quoted(jobFile)}`;
+  const rewritten = formatWrappedInvocation({
+    nodeBin: process.execPath,
+    binScript: BIN_SCRIPT,
+    jobFile,
+    host,
+    isWin: IS_WIN,
+    nodeOnPath: IS_WIN ? Boolean(findExecutable(['node'], [], env)) : false
+  });
 
   return {
     rewritten,
@@ -87,7 +122,7 @@ export function execFilteredCommand(cmd, { host = 'cli', originalCmd = '', windo
   return new Promise((resolve) => {
     const cfg = loadConfig({ host, env });
     const spec = IS_WIN
-      ? detectWindowsShell(cmd, windowsShell || cfg.windowsShell)
+      ? detectWindowsShell(cmd, windowsShell || cfg.windowsShell, host, env)
       : { bin: '/bin/sh', args: ['-c', cmd] };
 
     const child = spawn(spec.bin, spec.args, {

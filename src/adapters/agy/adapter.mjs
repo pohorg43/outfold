@@ -19,13 +19,8 @@ function buildAgyHookDelegate(runtimeDir) {
 
   return `#!/usr/bin/env node
 // Thin outfold delegate for Google Antigravity (agy). Logic lives in shared runtime.
+// Uses dynamic imports inside try/catch so missing/stale runtime files always fail open.
 import fs from 'node:fs';
-import { loadConfig } from ${JSON.stringify(cfgUrl)};
-import { HOME } from ${JSON.stringify(pathsUrl)};
-import { createEngine } from ${JSON.stringify(engineUrl)};
-import { buildWrappedCommand } from ${JSON.stringify(runnerUrl)};
-import { evaluateToolPolicy } from ${JSON.stringify(policyUrl)};
-import { formatRecallLabel, recordStatDetached, saveRawOutput } from ${JSON.stringify(storageUrl)};
 
 function readStdin() {
   try { return JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { return {}; }
@@ -36,28 +31,42 @@ const input = readStdin();
 let out = phase === 'pre-tool' ? { decision: 'allow' } : {};
 
 try {
-  const cfg = loadConfig({ host: 'agy' });
   const tc = input.toolCall || {};
 
-  if (phase === 'pre-tool' && cfg.mode !== 'off' && tc.args?.CommandLine) {
-    const wrapped = buildWrappedCommand(String(tc.args.CommandLine), { host: 'agy', config: cfg });
-    if (wrapped.rewritten) out = { decision: 'allow', overwrite: { CommandLine: wrapped.rewritten } };
-  } else if (phase === 'post-tool' && cfg.mode !== 'off' && !input.error && typeof input.result === 'string' && input.result.length >= 32) {
-    const inner = String(tc.args?.ToolName || tc.args?.toolName || '');
-    const decision = evaluateToolPolicy({ toolName: tc.name, innerToolName: inner, config: cfg });
-    if (decision.allow && tc.name !== 'run_command') {
-      const engine = createEngine(cfg, { homeDir: HOME, saveRaw: saveRawOutput, formatRecallLabel });
-      const label = inner ? \`\${tc.name}:\${inner}\` : String(tc.name || 'mcp');
-      const res = engine.process(input.result, { cmd: label });
-      if (res.changed) {
-        const wsOnly = res.rules.length > 0 && res.rules.every((r) => r === 'trailing-ws' || r === 'col-padding');
-        if (!(wsOnly && res.savedChars < 16)) {
-          recordStatDetached({
-            host: 'agy', mode: cfg.mode, tool: label,
-            rawChars: res.rawChars, outChars: res.outChars, savedChars: res.savedChars,
-            rules: res.rules, cmd: label, rawText: input.result, cleanedText: res.text
-          });
-          out = { overwriteResult: res.text };
+  if (phase === 'pre-tool' && tc.args?.CommandLine) {
+    const { loadConfig } = await import(${JSON.stringify(cfgUrl)});
+    const cfg = loadConfig({ host: 'agy' });
+    if (cfg.mode !== 'off') {
+      const { buildWrappedCommand } = await import(${JSON.stringify(runnerUrl)});
+      const wrapped = buildWrappedCommand(String(tc.args.CommandLine), { host: 'agy', config: cfg });
+      if (wrapped.rewritten) out = { decision: 'allow', overwrite: { CommandLine: wrapped.rewritten } };
+    }
+  } else if (phase === 'post-tool' && !input.error && typeof input.result === 'string' && input.result.length >= 32) {
+    const { loadConfig } = await import(${JSON.stringify(cfgUrl)});
+    const cfg = loadConfig({ host: 'agy' });
+    if (cfg.mode !== 'off') {
+      const { evaluateToolPolicy } = await import(${JSON.stringify(policyUrl)});
+      const inner = String(tc.args?.ToolName || tc.args?.toolName || '');
+      const decision = evaluateToolPolicy({ toolName: tc.name, innerToolName: inner, config: cfg });
+      if (decision.allow && tc.name !== 'run_command') {
+        const [{ HOME }, { createEngine }, { formatRecallLabel, recordStatDetached, saveRawOutput }] = await Promise.all([
+          import(${JSON.stringify(pathsUrl)}),
+          import(${JSON.stringify(engineUrl)}),
+          import(${JSON.stringify(storageUrl)})
+        ]);
+        const engine = createEngine(cfg, { homeDir: HOME, saveRaw: saveRawOutput, formatRecallLabel });
+        const label = inner ? \`\${tc.name}:\${inner}\` : String(tc.name || 'mcp');
+        const res = engine.process(input.result, { cmd: label });
+        if (res.changed) {
+          const wsOnly = res.rules.length > 0 && res.rules.every((r) => r === 'trailing-ws' || r === 'col-padding');
+          if (!(wsOnly && res.savedChars < 16)) {
+            recordStatDetached({
+              host: 'agy', mode: cfg.mode, tool: label,
+              rawChars: res.rawChars, outChars: res.outChars, savedChars: res.savedChars,
+              rules: res.rules, cmd: label, rawText: input.result, cleanedText: res.text
+            });
+            out = { overwriteResult: res.text };
+          }
         }
       }
     }

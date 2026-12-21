@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { cmdDoctor, cmdInit, cmdUninstall } from '../src/cli/commands.mjs';
 import { detectAllHosts } from '../src/adapters/index.mjs';
+import { formatWrappedInvocation } from '../src/core/runner.mjs';
 
 const BIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/outfold.mjs');
 
@@ -123,6 +124,84 @@ test('Thin adapters (agy, opencode, pi, claude) lifecycle and scriptable CLI com
       assert.equal(out.status, 0, out.stderr);
       const parsed = JSON.parse(out.stdout);
       assert.ok(parsed.hookSpecificOutput.updatedInput.command.includes('_exec-job'));
+    });
+
+    await t.test('Windows wrapper syntax, real shell execution of agy pre-tool hook, and fail-open on missing runtime', () => {
+      const winPath = formatWrappedInvocation({
+        nodeBin: 'C:\\Program Files\\nodejs\\node.exe',
+        binScript: 'C:\\Users\\dev\\AppData\\Local\\outfold\\runtime\\bin\\outfold.mjs',
+        jobFile: 'C:\\Users\\dev\\AppData\\Local\\Temp\\outfold-jobs\\j-1.json',
+        host: 'agy',
+        isWin: true,
+        nodeOnPath: true
+      });
+      assert.equal(winPath, 'node "C:/Users/dev/AppData/Local/outfold/runtime/bin/outfold.mjs" _exec-job "C:/Users/dev/AppData/Local/Temp/outfold-jobs/j-1.json"');
+
+      const winAgyFallback = formatWrappedInvocation({
+        nodeBin: 'C:\\Program Files\\nodejs\\node.exe',
+        binScript: 'C:\\outfold\\bin\\outfold.mjs',
+        jobFile: 'C:\\tmp\\j-1.json',
+        host: 'agy',
+        isWin: true,
+        nodeOnPath: false
+      });
+      assert.ok(winAgyFallback.startsWith('& "C:/Program Files/nodejs/node.exe" '));
+
+      const winClaudeFallback = formatWrappedInvocation({
+        nodeBin: 'C:\\Program Files\\nodejs\\node.exe',
+        binScript: 'C:\\outfold\\bin\\outfold.mjs',
+        jobFile: 'C:\\tmp\\j-1.json',
+        host: 'claude',
+        isWin: true,
+        nodeOnPath: false
+      });
+      assert.ok(winClaudeFallback.startsWith('"C:/Program Files/nodejs/node.exe" '));
+
+      const agyHook = path.join(detectAllHosts(env).find((h) => h.adapter.id === 'agy').state.installDir, 'scripts', 'hook.mjs');
+      const emitPs = path.join(tmp, 'emit-ps.mjs');
+      fs.writeFileSync(emitPs, "process.stdout.write('dup_ps_line_12345\\n'.repeat(6));\n");
+      const hookRes = spawnSync(process.execPath, [agyHook, 'pre-tool'], {
+        input: JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: `node "${emitPs.replace(/\\/g, '/')}"` } } }),
+        encoding: 'utf8',
+        env
+      });
+      assert.equal(hookRes.status, 0, hookRes.stderr);
+      const parsed = JSON.parse(hookRes.stdout);
+      assert.equal(parsed.decision, 'allow');
+      assert.ok(parsed.overwrite?.CommandLine);
+
+      const wrappedCmd = parsed.overwrite.CommandLine;
+      if (process.platform === 'win32') {
+        const psRun = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', wrappedCmd], { encoding: 'utf8', env });
+        assert.equal(psRun.status, 0, psRun.stderr);
+        assert.ok(psRun.stdout.includes('×5 more identical lines'), psRun.stdout);
+        // Re-create job for cmd.exe check
+        const hookRes2 = spawnSync(process.execPath, [agyHook, 'pre-tool'], {
+          input: JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: `node "${emitPs.replace(/\\/g, '/')}"` } } }),
+          encoding: 'utf8',
+          env
+        });
+        const wrappedCmd2 = JSON.parse(hookRes2.stdout).overwrite.CommandLine;
+        const cmdRun = spawnSync(env.COMSPEC || 'cmd.exe', ['/d', '/s', '/c', wrappedCmd2], { encoding: 'utf8', env });
+        assert.equal(cmdRun.status, 0, cmdRun.stderr);
+        assert.ok(cmdRun.stdout.includes('×5 more identical lines'), cmdRun.stdout);
+      } else {
+        const shRun = spawnSync('/bin/sh', ['-c', wrappedCmd], { encoding: 'utf8', env });
+        assert.equal(shRun.status, 0, shRun.stderr);
+        assert.ok(shRun.stdout.includes('×5 more identical lines'), shRun.stdout);
+      }
+
+      // Fail-open when runtime files are missing/moved
+      const brokenHook = path.join(tmp, 'broken-hook.mjs');
+      const hookSrc = fs.readFileSync(agyHook, 'utf8').replaceAll(pathToFileURL(path.join(env.OUTFOLD_HOME, 'runtime')).href, pathToFileURL(path.join(tmp, 'missing-runtime')).href);
+      fs.writeFileSync(brokenHook, hookSrc);
+      const brokenRes = spawnSync(process.execPath, [brokenHook, 'pre-tool'], {
+        input: JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'git status' } } }),
+        encoding: 'utf8',
+        env
+      });
+      assert.equal(brokenRes.status, 0, brokenRes.stderr);
+      assert.equal(JSON.parse(brokenRes.stdout).decision, 'allow');
     });
 
     await t.test('CLI `outfold run`, `outfold filter`, `outfold stats --json`, and `uninstall` work cleanly', () => {
