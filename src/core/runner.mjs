@@ -4,7 +4,7 @@
  * non-blocking detached worker (0 ms tokenizer latency on the command hot path).
  */
 
-import { spawn } from 'node:child_process';
+import { spawnCaptured } from './spawn-captured.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -125,16 +125,11 @@ export function execFilteredCommand(cmd, { host = 'cli', originalCmd = '', windo
       ? detectWindowsShell(cmd, windowsShell || cfg.windowsShell, host, env)
       : { bin: '/bin/sh', args: ['-c', cmd] };
 
-    const child = spawn(spec.bin, spec.args, {
-      stdio: ['inherit', 'pipe', 'pipe'],
+    const { child, readOutput } = spawnCaptured(spec.bin, spec.args, {
       windowsHide: true,
       windowsVerbatimArguments: Boolean(spec.verbatim),
       env
-    });
-
-    const chunks = [];
-    child.stdout.on('data', (c) => chunks.push(c));
-    child.stderr.on('data', (c) => chunks.push(c));
+    }, IS_WIN && host === 'codex');
 
     child.on('error', (err) => {
       process.stderr.write(`outfold runner error: ${err.message}\n`);
@@ -142,7 +137,14 @@ export function execFilteredCommand(cmd, { host = 'cli', originalCmd = '', windo
     });
 
     child.on('close', (code) => {
-      const rawBuf = Buffer.concat(chunks);
+      let rawBuf;
+      try {
+        rawBuf = readOutput();
+      } catch (err) {
+        process.stderr.write(`outfold capture error: ${err.message}\n`);
+        resolve(1);
+        return;
+      }
       if (cfg.mode === 'off' || isBinaryBuffer(rawBuf)) {
         process.stdout.write(rawBuf);
         resolve(code ?? 0);
