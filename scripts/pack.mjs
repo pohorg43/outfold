@@ -141,8 +141,8 @@ const prefix = `${name}-${version}`;
 const outDir = parseOutDir(process.argv.slice(2));
 
 const files = collectFiles(
-  ['LICENSE', 'README.md', 'README.ru.md', 'ARCHITECTURE.md', 'CONTRIBUTING.md', 'package.json', 'install.sh', 'install.bat', 'stats.sh', 'stats.bat'],
-  ['assets', 'bin', 'src', 'test', 'scripts']
+  ['LICENSE', 'README.md', 'README.ru.md', 'package.json', 'install.sh', 'install.bat', 'stats.sh', 'stats.bat'],
+  ['assets', 'bin', 'src']
 );
 
 const entries = files.map((rel) => {

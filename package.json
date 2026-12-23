@@ -14,6 +14,14 @@
   "bin": {
     "outfold": "./bin/outfold.mjs"
   },
+  "files": [
+    "assets",
+    "bin",
+    "src",
+    "LICENSE",
+    "README.md",
+    "README.ru.md"
+  ],
   "scripts": {
     "setup": "node ./bin/outfold.mjs init",
     "stats": "node ./bin/outfold.mjs stats",
