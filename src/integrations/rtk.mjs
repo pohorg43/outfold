@@ -7,7 +7,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { HOME, IS_WIN } from '../config/paths.mjs';
+import { envValue, IS_WIN, resolveHome } from '../config/paths.mjs';
 import { stripLeadingEnv, splitTopLevelSegments } from '../policy/shell-policy.mjs';
 
 // Commands where RTK's domain-specific compression cleanly complements `outfold` in cascade.
@@ -27,21 +27,26 @@ const RTK_BYPASS_SEGMENT_RE =
   /^(?:(?:\.{1,2}[/\\]|[/\\]|(?:[A-Za-z]:[/\\]))?(?:[^\s/\\]+[/\\])*)?(?:(?:find|grep|egrep|fgrep|rg|ast-grep|cat|head|tail|diff|wc|curl)(?:\.exe)?(?=\s|$)|git(?:\.exe)?\s+(?:(?:-[Cc]\s+\S+|-\S+)\s+)*(?:diff(?=\s|$)|log(?:\s+.*)?\s(?:-p\b|--patch\b))|ls(?:\.exe)?\s+(?:.*\s)?-[a-zA-Z]*l)/i;
 
 export function findRtkBin(env = process.env) {
-  if (env.RTK_BIN !== undefined) {
-    const custom = String(env.RTK_BIN).trim();
+  const override = envValue(env, 'RTK_BIN');
+  if (override !== undefined) {
+    const custom = String(override).trim();
     return custom && fs.existsSync(custom) ? custom : null;
   }
   const exe = IS_WIN ? 'rtk.exe' : 'rtk';
+  const home = resolveHome(env);
+  const localAppData = envValue(env, 'LOCALAPPDATA') || '';
+  const programFiles = envValue(env, 'ProgramFiles') || '';
+  const programFilesX86 = envValue(env, 'ProgramFiles(x86)') || '';
   const dirs = [
-    ...(env.PATH || '').split(path.delimiter).filter(Boolean),
-    path.join(HOME, '.local', 'bin'),
-    path.join(HOME, '.cargo', 'bin'),
+    ...(envValue(env, 'PATH') || '').split(path.delimiter).filter(Boolean),
+    path.join(home, '.local', 'bin'),
+    path.join(home, '.cargo', 'bin'),
     ...(IS_WIN
       ? [
-          path.join(env.LOCALAPPDATA || '', 'Programs', 'rtk'),
-          path.join(env.LOCALAPPDATA || '', 'cargo', 'bin'),
-          path.join(env.ProgramFiles || '', 'rtk'),
-          path.join(env['ProgramFiles(x86)'] || '', 'rtk')
+          localAppData ? path.join(localAppData, 'Programs', 'rtk') : '',
+          localAppData ? path.join(localAppData, 'cargo', 'bin') : '',
+          programFiles ? path.join(programFiles, 'rtk') : '',
+          programFilesX86 ? path.join(programFilesX86, 'rtk') : ''
         ]
       : ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin'])
   ];
@@ -61,6 +66,7 @@ export function getRtkVersion(rtkBin) {
     return execFileSync(rtkBin, ['--version'], {
       encoding: 'utf8',
       timeout: 1500,
+      windowsHide: true,
       stdio: ['ignore', 'pipe', 'ignore']
     }).trim();
   } catch {
@@ -74,6 +80,7 @@ export function readRtkSummary(rtkBin) {
     const out = execFileSync(rtkBin, ['gain', '--format', 'json'], {
       encoding: 'utf8',
       timeout: 2500,
+      windowsHide: true,
       stdio: ['ignore', 'pipe', 'ignore']
     });
     const parsed = JSON.parse(out);
@@ -106,6 +113,7 @@ export function tryRtkRewrite(cmd, rtkBin) {
     const res = spawnSync(rtkBin, ['rewrite', '--', cmd], {
       encoding: 'utf8',
       timeout: 1500,
+      windowsHide: true,
       stdio: ['ignore', 'pipe', 'ignore']
     });
     if (res.error || (res.status !== 0 && res.status !== 3)) return null;

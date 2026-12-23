@@ -1,19 +1,19 @@
 /**
- * Local-only append-only statistics store (`stats.jsonl` + `totals.json`).
- * Never persists raw or cleaned output text. Zero network calls.
+ * Local-only statistics. The bounded journal and lifetime checkpoint contain
+ * metadata only, never raw or cleaned output text.
  */
 
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveRuntimePaths } from '../config/paths.mjs';
 import { countTokensMetrics, MAX_TOKENIZER_CHARS } from '../metrics/tokenizer.mjs';
 import { splitTopLevelSegments, stripLeadingEnv } from '../policy/shell-policy.mjs';
+import { sameHandoff, scratchDir } from './scratch.mjs';
+import { enqueueStat, flushStats, loadCheckpoint, publishTokens } from './stats-journal.mjs';
 
-const STATS_MAX_BYTES = 512 * 1024;
 const WORKER_SCRIPT = fileURLToPath(new URL('../metrics/worker.mjs', import.meta.url));
 
 function emptyTotals() {
@@ -36,29 +36,34 @@ function emptyTotals() {
   };
 }
 
-export function readTotals(env = process.env) {
-  const { statsFile, totalsFile } = resolveRuntimePaths(env);
-  try {
-    if (fs.existsSync(totalsFile)) {
-      const parsed = JSON.parse(fs.readFileSync(totalsFile, 'utf8'));
-      if (parsed && typeof parsed.cmds === 'number') {
-        return { ...emptyTotals(), ...parsed, rules: parsed.rules || {}, byHost: parsed.byHost || {}, byTool: parsed.byTool || {} };
-      }
-    }
-  } catch {}
-  const totals = emptyTotals();
-  if (!fs.existsSync(statsFile)) return totals;
-  try {
-    for (const line of fs.readFileSync(statsFile, 'utf8').split('\n').filter(Boolean)) {
-      try {
-        applyRowToTotals(totals, JSON.parse(line));
-      } catch {}
-    }
-  } catch {}
+function totalsFrom(saved) {
+  const totals = { ...emptyTotals(), ...saved };
+  delete totals._commit; // internal recovery marker, not part of the public report
+  totals.rules ||= {};
+  totals.byHost ||= {};
+  totals.byTool ||= {};
   return totals;
 }
 
-function applyRowToTotals(totals, row) {
+function recover(env) {
+  const paths = resolveRuntimePaths(env);
+  flushStats(paths, addRow);
+  return paths;
+}
+
+export function readTotals(env = process.env) {
+  const paths = recover(env);
+  try { return totalsFrom(loadCheckpoint(paths).totals); } catch {
+    try {
+      const saved = JSON.parse(fs.readFileSync(paths.totalsFile, 'utf8'));
+      if (Number.isSafeInteger(saved?.cmds)) return totalsFrom(saved);
+    } catch {}
+    return emptyTotals();
+  }
+}
+
+function addRow(saved, row) {
+  const totals = totalsFrom(saved);
   const raw = Number(row.rawChars || 0);
   const out = Number(row.outChars || 0);
   const sav = Math.max(0, Number(row.savedChars || 0));
@@ -105,10 +110,11 @@ function applyRowToTotals(totals, row) {
   tb.out += out;
   tb.saved += sav;
   totals.byTool[tool] = tb;
+  return totals;
 }
 
 export function readRecentRows(limit = 50, env = process.env) {
-  const { statsFile } = resolveRuntimePaths(env);
+  const { statsFile } = recover(env);
   if (!fs.existsSync(statsFile)) return [];
   try {
     const lines = fs.readFileSync(statsFile, 'utf8').split('\n').filter(Boolean);
@@ -177,7 +183,7 @@ export function describeCommandBucket(rawCmd, tool = 'shell') {
 }
 
 export function readLowSavingsCandidates(limit = 6, env = process.env) {
-  const { statsFile } = resolveRuntimePaths(env);
+  const { statsFile } = recover(env);
   if (!fs.existsSync(statsFile)) return [];
   const buckets = new Map();
   try {
@@ -201,18 +207,13 @@ export function readLowSavingsCandidates(limit = 6, env = process.env) {
     .slice(0, limit);
 }
 
-export function recordStat(
-  { host = 'cli', mode = 'smart', tool = 'shell', rawChars = 0, outChars = 0, savedChars = 0, rules = [], cmd = '', rawText, cleanedText, skipTokenizer = false },
-  env = process.env
+function storeStat(
+  { host = 'cli', mode = 'smart', tool = 'shell', rawChars = 0, outChars = 0, savedChars = 0, rules = [], cmd = '' },
+  env, tokenMetrics, startWorker
 ) {
-  const tokenMetrics = skipTokenizer
-    ? { tokenizer: null, tokenStatus: 'skipped', rawTokens: null, outTokens: null, savedTokens: null }
-    : countTokensMetrics(rawText, cleanedText);
-  if (!rawChars || rawChars <= 0) return tokenMetrics;
-
+  if (!rawChars || rawChars <= 0) return false;
   try {
-    const { statsFile, totalsFile } = resolveRuntimePaths(env);
-    fs.mkdirSync(path.dirname(statsFile), { recursive: true });
+    const paths = resolveRuntimePaths(env);
     const row = {
       ts: Date.now(),
       host: String(host || 'cli'),
@@ -225,29 +226,70 @@ export function recordStat(
       rules: Array.isArray(rules) ? rules : [],
       cmd: String(cmd || '').replace(/\s+/g, ' ').slice(0, 90)
     };
-    const totals = readTotals(env);
-    fs.appendFileSync(statsFile, JSON.stringify(row) + '\n');
-    applyRowToTotals(totals, row);
-    fs.writeFileSync(totalsFile, JSON.stringify(totals));
-
-    try {
-      const st = fs.statSync(statsFile);
-      if (st.size > STATS_MAX_BYTES) {
-        const lines = fs.readFileSync(statsFile, 'utf8').split('\n').filter(Boolean);
-        fs.writeFileSync(statsFile, lines.slice(-Math.floor(lines.length / 2)).join('\n') + '\n');
-      }
-    } catch {}
-  } catch {}
-  return tokenMetrics;
+    const detached = enqueueStat(paths, row, startWorker);
+    flushStats(paths, addRow);
+    return detached;
+  } catch {
+    return false;
+  }
 }
 
-/**
- * Non-blocking detached stat + exact cl100k_base recorder for per-command CLI hooks
- * (`agy`, `claude`, `outfold run`/`filter`) — keeps hot-path latency at 0 ms.
- */
+function skipped() {
+  return { tokenizer: null, tokenStatus: 'skipped', rawTokens: null, outTokens: null, savedTokens: null };
+}
+
+export function recordStat(stat, env = process.env) {
+  const metrics = stat.skipTokenizer ? skipped() : countTokensMetrics(stat.rawText, stat.cleanedText);
+  storeStat(stat, env, metrics);
+  return metrics;
+}
+
+// Internal worker entry point (not re-exported from the storage API).
+export function recordStatTokens(id, metrics, env = process.env) {
+  const paths = resolveRuntimePaths(env);
+  publishTokens(paths, id, metrics);
+  flushStats(paths, addRow);
+}
+
+function startTokenizer(id, stat, env) {
+  let input, output;
+  try {
+    const tmpFile = path.join(scratchDir(env), `outfold-stat-${process.pid}-${crypto.randomUUID()}.json`);
+    output = fs.openSync(tmpFile, 'wx', 0o600);
+    const original = fs.fstatSync(output);
+    try {
+      input = fs.openSync(tmpFile, 'r');
+      if (!sameHandoff(fs.fstatSync(input), original)) return 0;
+    } finally {
+      // Unlink while still empty. The child inherits an independent read offset;
+      // even an abrupt exit before worker startup can't leave a named payload.
+      if (!sameHandoff(fs.lstatSync(tmpFile), original)) throw new Error('Tokenizer file changed');
+      fs.unlinkSync(tmpFile);
+    }
+    fs.writeFileSync(output, JSON.stringify({ id, rawText: stat.rawText, cleanedText: stat.cleanedText }));
+    const child = spawn(process.execPath, [WORKER_SCRIPT, '--stdin'], {
+      detached: true,
+      stdio: [input, 'ignore', 'ignore'],
+      windowsHide: true,
+      env
+    });
+    // Failed spawns have no PID, so the queued command is immediately eligible.
+    child.once('error', () => {});
+    child.unref();
+    return child.pid;
+  } catch {
+    return 0;
+  } finally {
+    for (const fd of [output, input]) {
+      if (fd !== undefined) try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+/** Exact cl100k_base tokenization runs outside the per-command CLI hook. */
 export function recordStatDetached(stat, env = process.env) {
   if (!stat?.rawChars || stat.rawChars <= 0) return false;
-  const shouldTokenize =
+  const shouldTokenize = !stat.skipTokenizer &&
     typeof stat.rawText === 'string' &&
     typeof stat.cleanedText === 'string' &&
     stat.rawText !== stat.cleanedText &&
@@ -257,21 +299,5 @@ export function recordStatDetached(stat, env = process.env) {
     recordStat(stat, env);
     return false;
   }
-
-  const tmpFile = path.join(os.tmpdir(), `outfold-stat-${process.pid}-${crypto.randomBytes(4).toString('hex')}.json`);
-  try {
-    fs.writeFileSync(tmpFile, JSON.stringify(stat), { mode: 0o600 });
-    const child = spawn(process.execPath, [WORKER_SCRIPT, tmpFile], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-      env
-    });
-    child.unref();
-    return true;
-  } catch {
-    try { fs.unlinkSync(tmpFile); } catch {}
-    recordStat({ ...stat, skipTokenizer: true }, env);
-    return false;
-  }
+  return storeStat(stat, env, skipped(), id => startTokenizer(id, stat, env));
 }

@@ -21,7 +21,7 @@
     "docs:sync": "node ./scripts/sync-readme.mjs",
     "docs:check": "node ./scripts/sync-readme.mjs --check",
     "pack": "node ./scripts/pack.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test"
   },
   "author": "pohorg43",
   "homepage": "https://github.com/pohorg43/outfold#readme",

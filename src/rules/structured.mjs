@@ -2,6 +2,9 @@
  * Category: structured_data (7 JSON, NDJSON, XML, ASCII-table & Struct rules). Pure zero-IO.
  */
 
+import { safePrefixEnd } from './terminal.mjs';
+import { jsonStringEnd, stripJsonWhitespace } from '../core/json-tokens.mjs';
+
 function compactJsonSmart(obj, depth = 0) {
   if (obj === null || typeof obj !== 'object') return JSON.stringify(obj);
   if (Array.isArray(obj)) {
@@ -325,7 +328,7 @@ function tryFormatJsonAsTable(parsed, baselineLen) {
 function sanitizeTableCell(s, maxLen) {
   const flat = String(s).replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ').trim();
   if (flat.length <= maxLen) return flat;
-  const keep = Math.max(16, maxLen - 12);
+  const keep = safePrefixEnd(flat, Math.max(16, maxLen - 12));
   return `${flat.slice(0, keep)}…(+${flat.length - keep}B)`;
 }
 
@@ -453,7 +456,8 @@ function formatRichArrayAsTable(arr, label = 'JSON array', opts = {}) {
 function pruneLargeJsonNode(node, depth = 0) {
   if (node === null || typeof node !== 'object') {
     if (typeof node === 'string' && node.length > 220) {
-      return `${node.slice(0, 180)}…(+${node.length - 180}B)`;
+      const keep = safePrefixEnd(node, 180);
+      return `${node.slice(0, keep)}…(+${node.length - keep}B)`;
     }
     return node;
   }
@@ -522,105 +526,145 @@ function tryFoldLargeJson(parsed, baselineLen) {
   return null;
 }
 
+// Tables and summaries use parsed values. Require an exact round trip of the entire
+// source (including wrapper metadata) before trusting any row or nested array.
+function canTabulateJson(parsed, compact) {
+  // Copying metadata by assignment can silently drop this key. Avoid decoding
+  // control escapes or lone surrogates into TSV. Rich cells can summarize LF,
+  // but a multiline key would split the header itself.
+  if (compact.includes('"__proto__":') || /[\x80-\x9f]/.test(compact)) return false;
+  let stringEnd = -1;
+  for (let i = compact.indexOf('\\'); i !== -1; i = compact.indexOf('\\', i + 2)) {
+    const escape = compact[i + 1];
+    if ('bftu'.includes(escape)) return false;
+    if (escape === 'r') {
+      // Allow CRLF inside values (e.g. GitHub/Windows text), never lone CR or keys.
+      if (compact[i + 2] !== '\\' || compact[i + 3] !== 'n') return false;
+      if (i > stringEnd) {
+        stringEnd = jsonStringEnd(compact, i + 1);
+        if (compact[stringEnd + 1] === ':') return false;
+      }
+      i += 2;
+    } else if (escape === 'n' && i > stringEnd) {
+      stringEnd = jsonStringEnd(compact, i + 1);
+      if (compact[stringEnd + 1] === ':') return false;
+    }
+  }
+  try {
+    return JSON.stringify(parsed) === compact;
+  } catch {
+    // Deeply nested JSON may parse successfully but exceed the serializer's stack.
+    return false;
+  }
+}
+
 export function tryCompactJsonBlock(str, mode = 'lossless', allow = () => true, opts = {}) {
   const canTable = mode === 'smart' && allow('json-table');
   const canCompact = allow('json-compact');
-  if (!canTable && !canCompact) return null;
+  if (!canTable && !canCompact && !opts.keepOriginal) return null;
   const t = str.trim();
   const isJsonShape = (t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'));
   const hasNewline = t.includes('\n');
-  if (isJsonShape && ((hasNewline && t.length >= 140) || (!hasNewline && canTable && t.length >= 240))) {
-    try {
-      const parsed = JSON.parse(t);
-      const compacted = hasNewline ? compactJsonSmart(parsed, 0) : t;
-      if (canTable) {
-        const tbl = tryFormatJsonAsTable(parsed, Math.min(t.length, compacted.length));
-        if (tbl) return { text: tbl, kind: 'json-table' };
-      }
-      const minified = hasNewline ? JSON.stringify(parsed) : t;
-      const budget = Number(opts?.maxChars) || 24000;
-      const largeThreshold = Math.max(16000, Math.floor(budget * 0.85));
-      if (canTable && Math.min(t.length, minified.length) > largeThreshold) {
-        const folded = tryFoldLargeJson(parsed, Math.min(t.length, minified.length));
-        if (folded) return { text: folded, kind: 'json-table' };
-      } else if (canTable && isObjectRecordArray(parsed) && Math.min(t.length, minified.length) >= 1500) {
-        const tbl = formatRichArrayAsTable(parsed, 'JSON array', { generous: true });
-        if (tbl && tbl.length < Math.min(t.length, compacted.length) * 0.78) {
-          return { text: tbl, kind: 'json-table' };
-        }
-      }
-      if (hasNewline && canCompact) {
-        const best =
-          compacted.length >= 1200
-            ? minified.length < compacted.length * 0.94 && compacted.length - minified.length >= 80
-              ? minified
-              : compacted
-            : compacted;
-        if (best.length < t.length * 0.94 && t.length - best.length >= 40) {
-          return { text: best, kind: 'json-compact' };
-        }
-      }
-    } catch {}
+  const eligible = hasNewline ? t.length >= 140 : canTable && t.length >= 240;
+  if (!isJsonShape || (!eligible && !opts.keepOriginal)) return null;
+
+  let parsed;
+  try {
+    parsed = JSON.parse(str);
+  } catch {
+    return null;
   }
-  return null;
+  const original = opts.keepOriginal ? { text: str, kind: null } : null;
+  if (!eligible || (!canTable && !canCompact)) return original;
+  const compact = stripJsonWhitespace(t);
+  if (canTable && canTabulateJson(parsed, compact)) {
+    const baseline = compact.length;
+    const table = tryFormatJsonAsTable(parsed, baseline);
+    if (table) return { text: table, kind: 'json-table' };
+    const budget = Number(opts?.maxChars) || 24000;
+    const largeThreshold = Math.max(16000, Math.floor(budget * 0.85));
+    if (baseline > largeThreshold) {
+      const folded = tryFoldLargeJson(parsed, baseline);
+      if (folded) return { text: folded, kind: 'json-table' };
+    } else if (baseline >= 1500 && isObjectRecordArray(parsed)) {
+      const rich = formatRichArrayAsTable(parsed, 'JSON array', { generous: true });
+      if (rich && rich.length < baseline * 0.78) return { text: rich, kind: 'json-table' };
+    }
+  }
+  if (hasNewline && canCompact && compact.length < t.length * 0.94 && t.length - compact.length >= 40) {
+    return { text: compact, kind: 'json-compact' };
+  }
+  return original;
 }
 
-/**
- * Finds and compacts embedded top-level JSON blocks inside mixed text output
- * (even when surrounded by both headers AND footers).
- */
+// Consume a complete top-level block once, even if it turns out not to be worth
+// compacting. Trying every possible closing line is costly and can turn a child
+// array into TSV inside an otherwise intact (and now invalid) JSON document.
+function embeddedJsonEnd(lines, start) {
+  let depth = 0;
+  for (let i = start; i < lines.length; i++) {
+    const line = lines[i];
+    for (let j = 0; j < line.length; j++) {
+      const c = line[j];
+      if (c === '"') j = jsonStringEnd(line, j);
+      else if (c === '{' || c === '[') depth++;
+      else if (c === '}' || c === ']') {
+        if (--depth === 0) return { end: i, complete: !line.slice(j + 1).trim() };
+      }
+    }
+  }
+  return { end: lines.length - 1, complete: false };
+}
+
+/** Process complete blocks first, then fold adjacent records as JSONL. */
 export function compactEmbeddedJsonBlocks(text, mode = 'lossless', allow = () => true) {
   const embAllow = (r) => (r === 'json-compact' ? allow('embedded-json') : allow(r));
   const lines = text.split('\n');
   const out = [];
-  let changed = false;
-  let usedTable = false;
+  const protectedJson = [];
+  const rules = new Set();
+  let records = [];
 
-  for (let i = 0; i < lines.length; ) {
-    const startLine = lines[i];
-    const trimmedStart = startLine.trim();
-    // Single-line embedded JSON array/object (>= 240 chars) inside compound command output
-    if (
-      mode === 'smart' &&
-      trimmedStart.length >= 240 &&
-      ((trimmedStart.startsWith('[{') && trimmedStart.endsWith('}]')) ||
-        (trimmedStart.startsWith('{') && trimmedStart.endsWith('}')))
-    ) {
-      const res1 = tryCompactJsonBlock(trimmedStart, mode, embAllow);
-      if (res1 && res1.text.length < trimmedStart.length * 0.9) {
-        out.push(res1.text);
-        changed = true;
-        if (res1.kind === 'json-table') usedTable = true;
-        i++;
-        continue;
-      }
-    }
-    if (startLine === '{' || startLine === '[') {
-      const closeChar = startLine === '{' ? '}' : ']';
-      let foundEnd = -1;
-      for (let j = i + 1; j < lines.length && j - i <= 2000; j++) {
-        if (lines[j] === closeChar) {
-          const candidate = lines.slice(i, j + 1).join('\n');
-          const res = tryCompactJsonBlock(candidate, mode, embAllow);
-          if (res) {
-            out.push(res.text);
-            changed = true;
-            if (res.kind === 'json-table') usedTable = true;
-            foundEnd = j;
-            break;
-          }
-        }
-      }
-      if (foundEnd >= 0) {
-        i = foundEnd + 1;
-        continue;
-      }
-    }
-    out.push(startLine);
-    i++;
+  // Protect structured output too: text dedup and padding rules can merge
+  // distinct TSV cells (e.g. "a b" and "a   b") or rewrite exact JSON tokens.
+  function emitBlock(block) {
+    protectedJson.push(block);
+    out.push(block);
+  }
+  function flushRecords() {
+    if (!records.length) return;
+    if (allow('json-compact')) records = compactNdjsonLines(records, rules);
+    if (mode === 'smart' && allow('ndjson-table')) records = foldNdjsonTables(records, rules).lines;
+    emitBlock(records.join('\n'));
+    records = [];
   }
 
-  return { text: out.join('\n'), changed, usedTable };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!/^(?:\{\s*(?:"|\}|$)|\[\s*(?:[\[{"\]0-9-]|true|false|null|$))/.test(line.trim())) {
+      flushRecords();
+      out.push(line);
+      continue;
+    }
+    // A line ending with '}' can still be just the first line of a wrapper.
+    const { end, complete } = embeddedJsonEnd(lines, i);
+    const candidate = end === i ? line : lines.slice(i, end + 1).join('\n');
+    const enabled = end - i <= 2000 ? embAllow : () => false;
+    i = end;
+    const result = complete && tryCompactJsonBlock(candidate, mode, enabled, { keepOriginal: true });
+    if (result?.kind) rules.add(result.kind === 'json-table' ? 'json-table' : 'embedded-json');
+    if (result && isJsonRecord(result.text) && !result.text.includes('\n')) {
+      records.push(result.text);
+    } else {
+      flushRecords();
+      if (result) emitBlock(result.text);
+      else out.push(candidate);
+    }
+  }
+  flushRecords();
+  const changed = rules.size > 0;
+  const usedTable = rules.has('json-table') || rules.has('ndjson-table');
+  return { text: changed ? out.join('\n') : text, changed, usedTable, protectedJson, rules };
 }
 
 /**
@@ -1019,23 +1063,28 @@ export function foldXmlTables(lines, rules) {
   return { lines: out, folded };
 }
 
+function isJsonRecord(line) {
+  return line?.startsWith('{') && line.endsWith('}');
+}
+
 /**
  * STRICT (100% reversible, valid JSONL preserved): Minifies contiguous runs (>=6 lines)
- * of padded JSON objects (`"s":"I",  "c":"CONTROL",   `) via `JSON.stringify`.
+ * of padded JSON objects (`"s":"I",  "c":"CONTROL",   `) without rewriting their tokens.
  */
 export function compactNdjsonLines(lines, rules) {
   if (lines.length < 6) return lines;
   const out = [];
   let changed = false;
   for (let i = 0; i < lines.length; ) {
-    if (lines[i].startsWith('{') && lines[i].endsWith('}')) {
+    if (isJsonRecord(lines[i])) {
       const minifiedRun = [];
       let rawLen = 0;
       let minLen = 0;
       let j = i;
-      while (j < lines.length && lines[j].startsWith('{') && lines[j].endsWith('}')) {
+      while (j < lines.length && isJsonRecord(lines[j])) {
         try {
-          const min = JSON.stringify(JSON.parse(lines[j]));
+          JSON.parse(lines[j]);
+          const min = stripJsonWhitespace(lines[j]);
           minifiedRun.push(min);
           rawLen += lines[j].length;
           minLen += min.length;
@@ -1046,7 +1095,7 @@ export function compactNdjsonLines(lines, rules) {
       }
       if (minifiedRun.length >= 6 && rawLen - minLen >= 60) {
         changed = true;
-        out.push(...minifiedRun);
+        for (const line of minifiedRun) out.push(line);
       } else {
         for (let k = i; k < j; k++) out.push(lines[k]);
       }
@@ -1104,10 +1153,10 @@ export function foldNdjsonTables(lines, rules) {
   const out = [];
   let folded = false;
   for (let i = 0; i < lines.length; ) {
-    if (lines[i].startsWith('{') && lines[i].endsWith('}')) {
+    if (isJsonRecord(lines[i])) {
       const parsedRun = [];
       let j = i;
-      while (j < lines.length && lines[j].startsWith('{') && lines[j].endsWith('}')) {
+      while (j < lines.length && isJsonRecord(lines[j])) {
         try {
           parsedRun.push(JSON.parse(lines[j]));
           j++;
@@ -1115,7 +1164,7 @@ export function foldNdjsonTables(lines, rules) {
           break;
         }
       }
-      if (parsedRun.length >= 8) {
+      if (parsedRun.length >= 8 && parsedRun.every((row, k) => canTabulateJson(row, stripJsonWhitespace(lines[i + k])))) {
         const origLen = lines.slice(i, j).join('\n').length;
         let tbl = null;
         const flatKeys = isHomogeneousFlatArray(parsedRun) || isSemiHomogeneousFlatArray(parsedRun);
@@ -1130,7 +1179,7 @@ export function foldNdjsonTables(lines, rules) {
         if (tbl && tbl.length < origLen * 0.85) {
           rules.add('ndjson-table');
           folded = true;
-          out.push(...tbl.split('\n').map((l) => l.replace(/[ \t]+$/, '')));
+          for (const line of tbl.split('\n')) out.push(line);
           i = j;
           continue;
         }

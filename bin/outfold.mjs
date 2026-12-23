@@ -17,28 +17,41 @@ async function main() {
   // Fast hot paths — avoid loading TUI, adapters, and RTK installer
   if (cmd === '_exec-job') {
     const { execJobFile } = await import('../src/core/runner.mjs');
-    process.exit(await execJobFile(args[1]));
+    process.exitCode = await execJobFile(args[1]);
+    return;
   }
 
   if (cmd === 'filter') {
     const { filterStdin } = await import('../src/core/runner.mjs');
-    process.exit(await filterStdin({
+    process.exitCode = await filterStdin({
       host: flagValue('--host') || 'cli',
       mode: flagValue('--mode') || '',
       cmd: flagValue('--cmd') || ''
-    }));
+    });
+    return;
   }
 
   if (cmd === 'run') {
-    const sep = args.indexOf('--');
-    const cmdTokens = sep !== -1 ? args.slice(sep + 1) : args.slice(1).filter((a) => !a.startsWith('--'));
-    const commandStr = cmdTokens.join(' ').trim();
-    if (!commandStr) {
-      console.error('Usage: outfold run -- <command>');
-      process.exit(2);
+    let i = 1, host = 'cli', argv = false;
+    for (; i < args.length; i++) {
+      if (args[i] === '--argv') argv = true;
+      else if (args[i] === '--host' && args[i + 1] && args[i + 1] !== '--') host = args[++i];
+      else break;
+    }
+    const separated = args[i] === '--';
+    const tokens = args.slice(i + Number(separated));
+    // The separator ends option parsing. Preserve legacy one-string commands;
+    // never concatenate an argument vector for execution by a shell.
+    const direct = argv || (separated && tokens.length > 1);
+    const command = direct ? tokens : tokens.join(' ');
+    if (args[i] === '--host' || !(direct ? tokens[0] : command.trim())) {
+      console.error('Usage: outfold run [--host cli] [--argv] -- <program> [args...] | <shell-string>');
+      process.exitCode = 2;
+      return;
     }
     const { execFilteredCommand } = await import('../src/core/runner.mjs');
-    process.exit(await execFilteredCommand(commandStr, { host: flagValue('--host') || 'cli' }));
+    process.exitCode = await execFilteredCommand(command, { host });
+    return;
   }
 
   if (cmd === 'get') {
@@ -94,10 +107,12 @@ async function main() {
   const {
     cmdConfigExport,
     cmdConfigImport,
+    cmdConfigLimits,
     cmdDoctor,
     cmdInit,
     cmdUninstall,
     collectStatsReport,
+    formatLimitsLines,
     formatStatsLines,
     runInteractiveTui,
     VERSION
@@ -116,12 +131,15 @@ async function main() {
       '  outfold                                    Open interactive TUI',
       '  outfold init [--yes] [--dry-run] [--host] [--no-rtk]  Install/update runtime, hosts & optional RTK dev',
       '  outfold filter [--mode ...] [--cmd ...]    Filter stdin -> stdout',
-      '  outfold run [--host cli] -- <cmd...>       Run command through outfold preserving exit code',
+      '  outfold run [--host cli] -- <program> <args...>   Pass arguments directly (no shell)',
+      '  outfold run [--host cli] -- <shell-string>        Run one command string in a shell',
+      '  outfold run --argv -- <program> [args...]         Force direct execution, even for one path',
       '  outfold get <id|path> [START:END] [-q term] [-C n] | --list  Slice/search cached raw output',
+      '  outfold config limits [--json]             Show effective limits and their sources for all hosts',
       '  outfold config export [file] [--patterns-only]  Export portable config/patterns JSON',
       '  outfold config import <file> [--replace] [--project]  Import global or .outfold.json preset',
-      '  outfold stats [--json]                     Show exact cl100k_base savings & cache status',
-      '  outfold doctor [--json]                    Check runtime, hooks & plugin compatibility',
+      '  outfold stats [--json]                     Show lifetime totals, recent savings & cache status',
+      '  outfold doctor [--json]                    Check runtime, hooks, plugins & effective limits',
       '  outfold rtk [install|status]               Manage optional RTK integration',
       '  outfold uninstall [--yes] [--dry-run]      Remove host delegates & shared runtime'
     ].join('\n'));
@@ -130,6 +148,11 @@ async function main() {
 
   if (cmd === 'config') {
     const sub = args[1] || '';
+    if (sub === 'limits') {
+      const limits = cmdConfigLimits();
+      console.log(flag('--json') ? JSON.stringify(limits, null, 2) : formatLimitsLines(limits).join('\n'));
+      return;
+    }
     if (sub === 'export') {
       const patternsOnly = flag('--patterns-only');
       const outFile = args.slice(2).find((a) => !a.startsWith('-')) || '';
@@ -149,7 +172,7 @@ async function main() {
       console.log(`[OK] Imported -> ${res.target} (patterns: error=${pc.error}, warn=${pc.warn}, surface=${pc.surface}, ignore=${pc.ignore})`);
       return;
     }
-    console.error('Usage: outfold config <export [file] [--patterns-only] | import <file> [--replace] [--project]>');
+    console.error('Usage: outfold config <limits [--json] | export [file] [--patterns-only] | import <file> [--replace] [--project]>');
     process.exit(2);
   }
 
@@ -170,7 +193,8 @@ async function main() {
     const doc = cmdDoctor();
     if (flag('--json')) {
       console.log(JSON.stringify(doc, null, 2));
-      process.exit(doc.ok ? 0 : 1);
+      process.exitCode = doc.ok ? 0 : 1;
+      return;
     }
     console.log(`outfold v${VERSION} — Doctor (${doc.ok ? 'OK' : 'ISSUES'})`);
     for (const c of doc.checks) console.log(`  [${c.ok ? 'OK' : '!!'}] ${c.name.padEnd(8)} ${c.detail}`);
@@ -179,7 +203,9 @@ async function main() {
       console.log(`  [${h.ok ? 'OK' : '!!'}] host:${h.id.padEnd(8)} ${st}`);
       for (const issue of h.issues) console.log(`         - ${issue}`);
     }
-    process.exit(doc.ok ? 0 : 1);
+    console.log(formatLimitsLines(doc.effectiveLimits).join('\n'));
+    process.exitCode = doc.ok ? 0 : 1;
+    return;
   }
 
   if (cmd === 'rtk') {
@@ -247,5 +273,5 @@ async function main() {
 
 main().catch((err) => {
   console.error(`outfold error: ${err?.message || err}`);
-  process.exit(1);
+  process.exitCode = 1;
 });

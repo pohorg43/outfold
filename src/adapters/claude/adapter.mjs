@@ -6,8 +6,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { IS_WIN, resolveHome, resolveRuntimePaths } from '../../config/paths.mjs';
-import { findExecutable, readJsonSafe, writeJsonPretty } from '../runtime.mjs';
+import { resolveHome, resolveRuntimePaths } from '../../config/paths.mjs';
+import { delegateMatchesRuntime, findExecutable, readJsonSafe, readJsonStrict, writeJsonPretty } from '../runtime.mjs';
+import { planHookRegistration } from '../hook-registration.mjs';
 
 const HOOK_MARKER = 'outfold-claude-hook';
 
@@ -25,14 +26,15 @@ try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch {}
 
 try {
   const cmd = input?.tool_input?.command;
-  if (typeof cmd === 'string' && cmd.trim()) {
+  const tool = input?.tool_name;
+  if ((tool === undefined || tool === 'Bash') && typeof cmd === 'string' && cmd.trim()) {
     const [{ loadConfig }, { buildWrappedCommand }] = await Promise.all([
       import(${JSON.stringify(cfgUrl)}),
       import(${JSON.stringify(runnerUrl)})
     ]);
     const cfg = loadConfig({ host: 'claude' });
     if (cfg.mode !== 'off') {
-      const wrapped = buildWrappedCommand(cmd, { host: 'claude', config: cfg });
+      const wrapped = buildWrappedCommand(cmd, { host: 'claude', outerShell: 'bash', config: cfg });
       if (wrapped.rewritten) {
         process.stdout.write(JSON.stringify({
           hookSpecificOutput: {
@@ -41,16 +43,11 @@ try {
             updatedInput: { ...input.tool_input, command: wrapped.rewritten }
           }
         }) + '\\n');
-        process.exit(0);
       }
     }
   }
 } catch {}
 `;
-}
-
-function isOutfoldEntry(entry) {
-  return Array.isArray(entry?.hooks) && entry.hooks.some((h) => String(h?.command || '').includes(HOOK_MARKER));
 }
 
 export const claudeAdapter = {
@@ -68,8 +65,7 @@ export const claudeAdapter = {
     const bin = findExecutable(['claude'], [path.join(home, '.local', 'bin'), path.join(home, '.claude', 'local')], env);
 
     const settings = readJsonSafe(settingsFile);
-    const preList = Array.isArray(settings?.hooks?.PreToolUse) ? settings.hooks.PreToolUse : [];
-    const registered = preList.some(isOutfoldEntry);
+    const { registered } = planHookRegistration(settings?.hooks?.PreToolUse, hookFile);
     let version = '';
     if (fs.existsSync(hookFile)) {
       const m = fs.readFileSync(hookFile, 'utf8').match(/outfold v([0-9.]+)/);
@@ -102,17 +98,17 @@ export const claudeAdapter = {
     ];
     if (dryRun) return { actions };
 
+    const parsed = readJsonStrict(state.settingsFile);
+    if (parsed.exists && parsed.error) {
+      throw new Error(`Refusing to overwrite invalid JSON in ${state.settingsFile}: ${parsed.error.message}`);
+    }
+
     fs.mkdirSync(path.dirname(state.hookFile), { recursive: true });
     fs.writeFileSync(state.hookFile, buildClaudeHookDelegate(runtimeDir, version), { mode: 0o755 });
 
-    const settings = readJsonSafe(state.settingsFile) || {};
+    const settings = parsed.data || {};
     settings.hooks = settings.hooks && typeof settings.hooks === 'object' ? settings.hooks : {};
-    const pre = Array.isArray(settings.hooks.PreToolUse) ? settings.hooks.PreToolUse.filter((e) => !isOutfoldEntry(e)) : [];
-    pre.push({
-      matcher: 'Bash',
-      hooks: [{ type: 'command', command: `node "${IS_WIN ? state.hookFile.replace(/\\/g, '/') : state.hookFile}"` }]
-    });
-    settings.hooks.PreToolUse = pre;
+    settings.hooks.PreToolUse = planHookRegistration(settings.hooks.PreToolUse, state.hookFile, { install: true }).groups;
     writeJsonPretty(state.settingsFile, settings);
     return { actions };
   },
@@ -124,25 +120,36 @@ export const claudeAdapter = {
       if (!dryRun) fs.rmSync(state.hookFile, { force: true });
     }
     const settings = readJsonSafe(state.settingsFile);
-    if (settings?.hooks?.PreToolUse && Array.isArray(settings.hooks.PreToolUse)) {
-      const filtered = settings.hooks.PreToolUse.filter((e) => !isOutfoldEntry(e));
-      if (filtered.length !== settings.hooks.PreToolUse.length) {
-        actions.push({ op: 'patch', target: state.settingsFile });
-        if (!dryRun) {
-          settings.hooks.PreToolUse = filtered;
-          writeJsonPretty(state.settingsFile, settings);
-        }
+    const { registered, groups } = planHookRegistration(settings?.hooks?.PreToolUse, state.hookFile);
+    if (registered) {
+      actions.push({ op: 'patch', target: state.settingsFile });
+      if (!dryRun) {
+        settings.hooks.PreToolUse = groups;
+        writeJsonPretty(state.settingsFile, settings);
       }
     }
     return { actions };
   },
 
-  doctor({ state }) {
+  doctor({ state, runtimeDir }) {
     const issues = [];
     if (!state.installed) return { ok: true, issues };
-    const settings = readJsonSafe(state.settingsFile);
-    const pre = Array.isArray(settings?.hooks?.PreToolUse) ? settings.hooks.PreToolUse : [];
-    const foreign = pre.filter((e) => !isOutfoldEntry(e) && /Bash/i.test(String(e?.matcher || '')));
+    const src = fs.existsSync(state.hookFile) ? fs.readFileSync(state.hookFile, 'utf8') : '';
+    if (!delegateMatchesRuntime(src, runtimeDir, 'src', 'core', 'runner.mjs')) {
+      issues.push('delegate points to stale runtime path (run `outfold init`)');
+    }
+    const parsed = readJsonStrict(state.settingsFile);
+    if (parsed.exists && parsed.error) {
+      issues.push(`invalid JSON in ${state.settingsFile}: ${parsed.error.message}`);
+      return { ok: false, issues };
+    }
+    const settings = parsed.data;
+    const { groups: pre } = planHookRegistration(settings?.hooks?.PreToolUse, state.hookFile);
+    const foreign = pre.filter((e) => {
+      if (!Array.isArray(e?.hooks) || !e.hooks.length) return false;
+      const m = String(e?.matcher ?? '').trim();
+      return !m || m === '*' || /Bash/i.test(m);
+    });
     for (const entry of foreign) {
       const cmds = (entry.hooks || []).map((h) => String(h?.command || '')).join(' ');
       if (/\brtk\b/i.test(cmds)) {
@@ -155,6 +162,6 @@ export const claudeAdapter = {
         issues.push('info: another Bash PreToolUse hook is present in settings.json — outfold skips already-wrapped commands');
       }
     }
-    return { ok: true, issues };
+    return { ok: issues.every((i) => i.startsWith('warn:') || i.startsWith('info:')), issues };
   }
 };

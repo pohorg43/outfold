@@ -19,17 +19,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            node: 18
-          - os: ubuntu-latest
-            node: 20
-          - os: ubuntu-latest
-            node: 22
-          - os: macos-latest
-            node: 22
-          - os: windows-latest
-            node: 22
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: [18, 20, 22]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -39,4 +30,5 @@ jobs:
       - run: npm test
       - run: node ./bin/outfold.mjs --help
       - run: node ./bin/outfold.mjs init --yes --dry-run
+      - run: node ./scripts/smoke.mjs
       - run: npm run pack -- --out dist-smoke

@@ -4,7 +4,7 @@
 
 > **Русская версия:** [README.ru.md](./README.ru.md) · **Architecture:** [ARCHITECTURE.md](./ARCHITECTURE.md)
 
-Deterministic, zero-build **tool-output compressor** for AI coding agents (**Antigravity**, **OpenCode 1.x & 2.x**, **Pi**, **Claude Code**, **DeepSeek Harness**, **Codex**, and universal CLI) — pure modular Node.js ESM (`>= 18`), 100% offline runtime, shared runtime + thin 30-line host delegates, unified alternate-screen TUI, and a modular lossless & smart compression pipeline.
+Deterministic, zero-build **tool-output compressor** for AI coding agents (**Antigravity**, **OpenCode 1.x & 2.x**, **Pi**, **Claude Code**, **DeepSeek Harness**, **Codex**, and universal CLI) — pure modular Node.js ESM (`>= 18`), 100% offline runtime, shared runtime + thin host delegates, unified alternate-screen TUI, and a modular lossless & smart compression pipeline.
 
 ## Why outfold? (vs RTK & tokf)
 
@@ -37,13 +37,33 @@ Scriptable non-interactive CLI:
 ```bash
 outfold init --yes --dry-run          # preview all file changes before touching disk
 outfold init --yes                    # install shared runtime + thin delegates for detected agents
-outfold run -- cargo test             # wrap any command preserving exact exit code
+outfold run -- cargo test             # run the executable with its arguments
 cat build.log | outfold filter        # filter stdin -> stdout
 outfold stats [--json]                # exact cl100k_base savings, cache & RTK summary
+outfold config limits [--json]        # effective limits and sources for the CLI and six hosts
 outfold doctor [--json]               # verify runtime, hooks & foreign-plugin compatibility
 outfold rtk install                   # optional: install SHA-256 verified RTK dev build
 outfold uninstall --yes               # remove all host delegates & shared runtime
 ```
+
+### Running commands
+
+- `outfold run -- node -e 'console.log(42)'` passes multiple arguments **directly** to the executable. Empty arguments, spaces and flags after `--` are data. Put outfold options before `--`. For a single executable path with spaces, use `outfold run --argv -- "/path/to/my tool"`.
+- **Migration:** pass pipelines, shell builtins and expansions as **one** string, e.g. `outfold run -- 'git status | head'`. A single string still runs in `/bin/sh` on POSIX or the selected Windows shell (`hosts.<id>.windowsShell`). Without `--` the legacy shell form remains. On Windows use a shell string for `.cmd`/`.bat` launchers; direct execution never retries through a shell.
+- Hooks skip known live streams, file redirects and unsupported dialects. Direct `run` lets recognised live commands inherit the terminal. Otherwise capture buffers and combines stdout/stderr until the child closes; the output budget is not a memory limit or a guarantee of cross-stream order.
+- `outfold doctor --json` compares the installed runtime to the source or, when run from the installation, its saved `runtime-manifest.json`. A missing reference is reported, not silently recreated. Reinstall from a trusted distribution to update both runtime and delegates.
+
+### Limits and storage
+
+`outfold config limits` shows the active values and their sources for the CLI and each host. Use `--json` for `{ value, source }` entries, also available in `doctor --json` as `effectiveLimits`. An explicit file value is reported as such even if it equals a default. `ignored` names rejected inputs without printing their contents.
+
+For each budget key, project settings override global settings **within the same scope**. Host budgets, including built-in presets, then override shared budgets. Accepted `OUTFOLD_MAX_CHARS` and `OUTFOLD_MAX_LINES` values win last. For example, `{"budgets":{"maxLines":75}}` sets the CLI to 75; agy stays at 220. To change agy, set `{"hosts":{"agy":{"budgets":{"maxLines":75}}}}`. This release does not change precedence or validation.
+
+Raw recall stores at most `fileCapMb = min(singleMaxMb, maxMb)` MiB per entry, stopping at a whole UTF-8 character. A `partial raw` link gives saved/total bytes, not a complete original. Publication is atomic and the file is checked after pruning; later writes, expiry or clearing the cache may still remove it. `ttlHours: 0` disables age-based eviction, not the size or count limits.
+
+Local stats separate recent history (`stats.jsonl`, rotated above 512 KiB) from lifetime totals. Writers queue command metadata before starting tokenization. A later read or write can finish an interrupted commit from `stats-checkpoint.json` or count a dead worker's command without token counts. `totals.json` is a public copy, not the only state file. No raw or filtered output is stored in these records.
+
+During normal use, outfold checks up to 64 names at a time for abandoned temporary files in its own directories. It skips recent files (under a day), active or unverifiable owners, and links. This is best-effort cleanup, not a guarantee that all files are immediately removed.
 
 ## Modes & Guarantees
 
@@ -76,7 +96,7 @@ outfold uninstall --yes               # remove all host delegates & shared runti
 
 ## Configuration (`schemaVersion: 1`)
 
-Precedence: **`OUTFOLD_*` env** (`OUTFOLD_DISABLED=1` always wins) → **`.outfold.json`** (project) → **`~/.config/outfold/config.json`** (Windows: `%APPDATA%\outfold\config.json`) → **defaults**.
+Precedence for the same key and scope (see [Limits and storage](#limits-and-storage) for host presets): **`OUTFOLD_*` env** (`OUTFOLD_DISABLED=1` always wins) → **`.outfold.json`** (project) → **`~/.config/outfold/config.json`** (Windows: `%APPDATA%\outfold\config.json`) → **defaults**.
 
 ```json
 {
@@ -92,8 +112,12 @@ Precedence: **`OUTFOLD_*` env** (`OUTFOLD_DISABLED=1` always wins) → **`.outfo
 }
 ```
 
+In `smart`, `maxChars` (UTF-16 code units) and `maxLines` are **soft targets** for the final text, including omission markers and the raw link. An intact record, diagnostic, patch or protected input can exceed them. In that case `engine.process()` returns `budgetExceeded: { chars, lines, reason }` with the excess, without slicing the text. Counts in the middle marker refer to the omitted range, not the whole log.
+
+A `non-applicable preview` is not a patch. It may contain whole hunks and quoted fragments with body-relative line ranges. Use the original for patching. Lossy sections share one raw snapshot when available. Short Git IDs are disambiguated within the output, not across a repository.
+
 ## Metrics & License
 
-`outfold stats` measures changed outputs (up to 1M chars) using a vendored minimal subset of `gpt-tokenizer` (`cl100k_base`, MIT) — in-process for OpenCode/Pi and via a non-blocking detached worker (0 ms hot-path overhead) for CLI hooks. This is a reference encoding, not provider billing tokens.
+`outfold stats` measures changed outputs (up to 1M chars) using a vendored minimal subset of `gpt-tokenizer` (`cl100k_base`, MIT) — in-process for OpenCode/Pi/DeepSeek Harness and via a detached worker for CLI hooks. This is a reference encoding, not provider billing tokens.
 
 [MIT](./LICENSE)

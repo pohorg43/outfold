@@ -3,6 +3,41 @@
  * and diff hunks from accidental whitespace or padding mutations.
  */
 
+// Line-based transforms cannot tell whether padding, redraws or even repeated
+// lines are literal data. Opt out before section splitting can hide the opener.
+const FENCED_RE = /^[ \t]*(?:```|~~~[\w+-]*[ \t]*$)|'''|"""/m;
+const HEREDOC_RE = /<<[-~]?[ \t]*(?:'[^'\r\n]+'|"[^"\r\n]+"|\\?[\w.-]+)[ \t]*(?:[;<>|&#]|$)|@['"][ \t]*$/m;
+const YAML_BLOCK_RE = /^[ \t]*(?:-[ \t]+)?(?:[\p{L}\p{N}_.-]+:|"[^"\r\n]+":|'[^'\r\n]+':|-)[ \t]+[|>][1-9+-]{0,2}[ \t]*(?:#.*)?$/mu;
+const YAML_ROOT_RE = /^(?:---[ \t]*\r?\n)?[|>][1-9+-]{0,2}[ \t]*(?:#[^\r\n]*)?\r?\n[ \t]/;
+const MULTILINE_STRING_RE = /^[ \t]*(?:(?:[\w$.]+[ \t]+)?[\w$.]+[ \t]*[:=][ \t]*|(?:echo|printf)[ \t]+)?(?:"(?:[^"\\\r\n]|\\.)*|'(?:[^'\\\r\n]|\\.)*)\r?\n/m;
+const SOURCE_RE = /^[ \t]*(?:export[ \t]+)?(?:const|let|var|function|class|def|import|public|private)[ \t]+\w/;
+const SOURCE_CMD_RE = /^(?:cat|head|tail|type|get-content|gc)[ \t].*(?:\.(?:[cm]?[jt]sx?|py|rb|go|rs|[ch](?:pp)?|java|kt|cs|sh|ps1|ya?ml|toml|sql)|Makefile)["']?(?:\s|$)/i;
+
+function hasMultilineTemplate(text) {
+  if (!text.includes('`') || !/(?:^|[=(:,>{]|\breturn)[ \t]*[\w$.]*`/m.test(text)) return false;
+  // A closing backtick in an inline code example isn't another opener.
+  let open = false;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\\' && text[i + 1] !== '\n') i++;
+    else if (text[i] === '`') open = !open;
+    else if (open && text[i] === '\n') return true;
+  }
+  return false;
+}
+
+export function hasSensitiveLayout(text, cmd) {
+  // Most logs have none of the delimiters that introduce a literal.
+  if (text.includes('\n') && /["'`~<>|]/.test(text)) {
+    if (FENCED_RE.test(text) || HEREDOC_RE.test(text) || YAML_BLOCK_RE.test(text) || YAML_ROOT_RE.test(text)) return true;
+    if (hasMultilineTemplate(text) || MULTILINE_STRING_RE.test(text)) return true;
+  }
+
+  // Mere indentation isn't column padding. Keep ordinary budget handling for
+  // long sources without any whitespace at risk (e.g. minified bundles).
+  return (SOURCE_RE.test(text) || SOURCE_CMD_RE.test(cmd || '')) &&
+    /\r|[ \t]$|\n\n\n|\S {2}(?: |\t)/m.test(text);
+}
+
 export function collapseUnquotedPadding(line) {
   if (!line || !/ {3,}/.test(line)) return line;
   const mIndent = line.match(/^([ \t]*)(.*)$/);

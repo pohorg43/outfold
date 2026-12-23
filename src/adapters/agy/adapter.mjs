@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolveHome } from '../../config/paths.mjs';
-import { findExecutable, readJsonSafe, tryExecQuiet, writeJsonPretty } from '../runtime.mjs';
+import { delegateMatchesRuntime, findExecutable, readJsonSafe, tryExecQuiet, writeJsonPretty } from '../runtime.mjs';
 
 function buildAgyHookDelegate(runtimeDir) {
   const runnerUrl = pathToFileURL(path.join(runtimeDir, 'src', 'core', 'runner.mjs')).href;
@@ -33,20 +33,20 @@ let out = phase === 'pre-tool' ? { decision: 'allow' } : {};
 try {
   const tc = input.toolCall || {};
 
-  if (phase === 'pre-tool' && tc.args?.CommandLine) {
+  if (phase === 'pre-tool' && tc.name === 'run_command' && typeof tc.args?.CommandLine === 'string') {
     const { loadConfig } = await import(${JSON.stringify(cfgUrl)});
     const cfg = loadConfig({ host: 'agy' });
     if (cfg.mode !== 'off') {
       const { buildWrappedCommand } = await import(${JSON.stringify(runnerUrl)});
       const wrapped = buildWrappedCommand(String(tc.args.CommandLine), { host: 'agy', config: cfg });
-      if (wrapped.rewritten) out = { decision: 'allow', overwrite: { CommandLine: wrapped.rewritten } };
+      if (wrapped.rewritten) out = { decision: 'allow', overwrite: { ...tc.args, CommandLine: wrapped.rewritten } };
     }
   } else if (phase === 'post-tool' && !input.error && typeof input.result === 'string' && input.result.length >= 32) {
     const { loadConfig } = await import(${JSON.stringify(cfgUrl)});
     const cfg = loadConfig({ host: 'agy' });
     if (cfg.mode !== 'off') {
       const { evaluateToolPolicy } = await import(${JSON.stringify(policyUrl)});
-      const inner = String(tc.args?.ToolName || tc.args?.toolName || '');
+      const inner = String(tc.args?.ToolName || tc.args?.toolName || tc.args?.tool_name || '');
       const decision = evaluateToolPolicy({ toolName: tc.name, innerToolName: inner, config: cfg });
       if (decision.allow && tc.name !== 'run_command') {
         const [{ HOME }, { createEngine }, { formatRecallLabel, recordStatDetached, saveRawOutput }] = await Promise.all([
@@ -172,7 +172,7 @@ export const agyAdapter = {
     if (!state.installed) return { ok: true, issues };
     const hookFile = path.join(state.installDir, 'scripts', 'hook.mjs');
     const src = fs.existsSync(hookFile) ? fs.readFileSync(hookFile, 'utf8') : '';
-    if (!src.includes(pathToFileURL(runtimeDir).href.slice(0, 24))) {
+    if (!delegateMatchesRuntime(src, runtimeDir, 'src', 'core', 'runner.mjs')) {
       issues.push('delegate points to stale runtime path (run `outfold init`)');
     }
     // Check sibling Antigravity plugins for known PreToolUse run_command conflicts

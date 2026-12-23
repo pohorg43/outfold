@@ -4,6 +4,14 @@ import path from 'node:path';
 export const IS_WIN = process.platform === 'win32';
 export const HOME = os.homedir();
 
+// Plain environment snapshots (unlike Windows process.env) are case-sensitive.
+export function envValue(env, name, isWin = IS_WIN) {
+  if (env[name] !== undefined || !isWin) return env[name];
+  const upper = name.toUpperCase();
+  const key = Object.keys(env).find(k => k.toUpperCase() === upper);
+  return key === undefined ? undefined : env[key];
+}
+
 export function resolveHome(env = process.env) {
   return env.HOME || env.USERPROFILE || HOME;
 }
@@ -43,22 +51,26 @@ export function resolveGlobalConfigDir(env = process.env) {
 export function resolveRuntimePaths(env = process.env) {
   const homeDir = resolveOutfoldHome(env);
   const configDir = resolveGlobalConfigDir(env);
+  // Embedded callers can provide an isolated environment distinct from this process.
+  const tmp = env === process.env ? os.tmpdir() : (IS_WIN
+    ? envValue(env, 'TEMP') || envValue(env, 'TMP') || envValue(env, 'TMPDIR')
+    : env.TMPDIR || env.TMP || env.TEMP) || os.tmpdir();
   return {
     homeDir,
     runtimeDir: path.join(homeDir, 'runtime'),
     stateDir: path.join(homeDir, 'state'),
-    jobsDir: path.join(os.tmpdir(), 'outfold-jobs'),
+    jobsDir: path.join(tmp, 'outfold-jobs'),
     configDir,
     globalConfigFile: env.OUTFOLD_CONFIG?.trim()
-      ? path.resolve(expandHome(env.OUTFOLD_CONFIG))
+      ? path.resolve(expandHome(env.OUTFOLD_CONFIG, env))
       : path.join(configDir, 'config.json'),
-    defaultRawCacheDir: path.join(os.tmpdir(), 'outfold-raw-cache'),
+    defaultRawCacheDir: path.join(tmp, 'outfold-raw-cache'),
     statsFile: path.join(homeDir, 'state', 'stats.jsonl'),
     totalsFile: path.join(homeDir, 'state', 'totals.json')
   };
 }
 
-export function resolveCustomPath(rawPath, fallback) {
-  const expanded = expandHome(rawPath);
+export function resolveCustomPath(rawPath, fallback, env = process.env) {
+  const expanded = expandHome(rawPath, env);
   return expanded ? path.resolve(expanded) : fallback;
 }

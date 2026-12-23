@@ -9,23 +9,28 @@
  */
 
 import { classifyContent, computeDiffLineMask, isBinaryBuffer } from './classify.mjs';
-import { enforcePostGuards } from './guards.mjs';
+import { hasSensitiveLayout } from './spans.mjs';
+import { DIFF_PREVIEW_RE, enforcePostGuards, keepsJsonBlocks } from './guards.mjs';
 import { createRuleGate, CATEGORIES, OPT_IN_RULES, ALL_RULES, CATEGORY_IDS, RULE_TO_CATEGORY } from './registry.mjs';
 import { detectAlreadyFiltered } from '../policy/foreign-filters.mjs';
 
-import { ANSI_RE, DIVIDER_RE, trimTrailingHorizWs, collapsePaddingOutsideQuotes, collapseDotLeaders, foldLsLongListings, revealHiddenUnicode } from '../rules/terminal.mjs';
+import { ANSI_RE, DIVIDER_RE, foldCarriageReturns, foldLongLine, trimTrailingHorizWs, collapsePaddingOutsideQuotes, collapseDotLeaders, foldLsLongListings, revealHiddenUnicode } from '../rules/terminal.mjs';
 import { foldRepeatedDeepPathPrefix, foldRepeatedUrlPrefix, foldRepeatedSymbols, foldRepeatedLiterals, foldDelimitedTableDict, foldRepeatedLinePrefixes, foldGrepByFile, foldSameValueSuffixRuns, foldPathTree, foldDiffHeaders, foldSearchResults } from '../rules/paths-dicts.mjs';
-import { tryCompactJsonBlock, compactEmbeddedJsonBlocks, compactNdjsonLines, foldAsciiTables, foldStructRecords, foldXmlTables, foldNdjsonTables, foldWebMarkdown } from '../rules/structured.mjs';
+import { tryCompactJsonBlock, compactEmbeddedJsonBlocks, foldAsciiTables, foldStructRecords, foldXmlTables, foldWebMarkdown } from '../rules/structured.mjs';
 import { foldPipSatisfied, dedupPythonWarnings, foldPytestPassed, foldGradleTasks, foldAptProgress, foldBuildProgress, foldDotnetMsbuild, foldDockerBuildkit, foldTestRunners, foldBlockProgress, foldCompilerDiagnostics } from '../rules/builds-tests.mjs';
-import { foldSyslogHeaders, foldLogcatHeaders, foldIsoLogHeaders, foldAccessLogHeaders, foldGitLog, foldRepeatedLongLines, normalizeLogSignature, foldFsErrorFloods, foldAccidentalUsageWalls, foldNumericTemplates, extractVerbatimHashes, foldCrossOutputRepeats } from '../rules/logs-errors.mjs';
+import { foldSyslogHeaders, foldLogcatHeaders, foldIsoLogHeaders, foldAccessLogHeaders, foldGitLog, gitLogShortIds, foldRepeatedLongLines, normalizeLogSignature, foldFsErrorFloods, foldAccidentalUsageWalls, foldNumericTemplates, extractVerbatimHashes, foldCrossOutputRepeats } from '../rules/logs-errors.mjs';
 import { foldPythonTracebacks, foldJvmStackTraces, foldNodeStackTraces, foldPsAndJvmNoise, foldPsProcessRows } from '../rules/stacks-procs.mjs';
 import { matchUniformHexLine, foldElfLeadingZeros, foldDisasmSelfSymbols, foldDisasmNopSleds, foldDisasmOpcodes, foldJavapBoilerplate } from '../rules/binary-re.mjs';
-import { rleRepeatedArrayLiterals, foldMiddleToBudget, foldDiffToBudget } from '../rules/budgets.mjs';
+import { isDiagnosticLine, rleRepeatedArrayLiterals, foldMiddleToBudget, foldDiffToBudget } from '../rules/budgets.mjs';
 
 export { CATEGORIES, OPT_IN_RULES, ALL_RULES, CATEGORY_IDS, RULE_TO_CATEGORY, createRuleGate, isBinaryBuffer };
 
 const noopSaveRaw = () => ({ path: '', truncated: false, savedBytes: 0, totalBytes: 0 });
-const defaultFormatRecall = (info) => (info?.path ? `full output: ${info.path}` : '');
+const defaultFormatRecall = (info) => {
+  if (!info?.path) return '';
+  if (info.truncated) return `partial raw (${info.savedBytes}/${info.totalBytes} bytes): ${info.path}`;
+  return `full output: ${info.path}`;
+};
 
 export function createEngine(config = {}, deps = {}) {
   const homeDir = deps.homeDir ?? '';
@@ -39,40 +44,118 @@ export function createEngine(config = {}, deps = {}) {
     }
     const rawChars = rawText.length;
     const mode = ctx.mode || config.mode || 'smart';
-    if (mode === 'off') {
-      return { text: rawText, changed: false, rawChars, outChars: rawChars, savedChars: 0, rules: [], rawPath: '' };
-    }
-
-    // Code Mode protection: leave valid whole JSON byte-for-byte intact
-    if (ctx.preserveJson === true) {
-      try {
-        JSON.parse(rawText);
-        return { text: rawText, changed: false, rawChars, outChars: rawChars, savedChars: 0, rules: [], rawPath: '' };
-      } catch {}
-    }
-
-    // Idempotency & foreign-plugin coexistence: never re-fold already-filtered outputs
-    if (!ctx.allowRefold && detectAlreadyFiltered(rawText)) {
-      return { text: rawText, changed: false, rawChars, outChars: rawChars, savedChars: 0, rules: [], rawPath: '' };
-    }
-
     const allow = createRuleGate({
       disabledCategories: ctx.disabledCategories ?? config.categories?.disabled ?? [],
       disabledRules: ctx.disabledRules ?? config.rules?.disabled ?? [],
       enabledRules: ctx.enabledRules ?? config.rules?.enabled ?? []
     });
-
+    const maxLines = allow('head-tail-fold') ? (Number(ctx.maxLines ?? config.budgets?.maxLines) || 400) : Infinity;
+    const jsonBudget = Number(ctx.maxChars ?? config.budgets?.maxChars) || 24000;
+    const maxChars = allow('char-budget') ? jsonBudget : Infinity;
+    const anomalies = ctx.anomalies ?? config.anomalies;
+    const patterns = ctx.patterns ?? config.patterns;
     const rules = new Set();
     const hadTrailingNewline = rawText.endsWith('\n');
     let text = rawText;
     let needsRawRecall = false;
-    let rawPath = '';
+    let rawInfo;
+    let rawPath = '', rawLabel = '';
 
-    const persistRecall = () => {
-      if (ctx.persistRaw === false || config.rawCache?.enabled === false) {
-        return { path: '', truncated: false, savedBytes: 0, totalBytes: 0 };
+    // Budgets are soft targets. Report actual excess after all markers and guards,
+    // without appending diagnostics to protected JSON, patches or source literals.
+    const finish = (output, reason) => {
+      // The cache can be evicted during post-processing (e.g. a later hook).
+      // Let storage check its own handle; the engine never opens paths itself.
+      if (output !== rawText && rawPath && typeof rawInfo?.isAvailable === 'function') {
+        let live = false;
+        try { live = rawInfo.isAvailable(); } catch {}
+        if (!live) {
+          rawPath = '';
+          // Don't edit an ambiguous occurrence supplied by the user.
+          const at = output.indexOf(rawLabel);
+          output = at >= 0 && rawLabel && output.lastIndexOf(rawLabel) === at && !rawText.includes(rawLabel)
+            ? output.replace(rawLabel, 'raw unavailable') : rawText;
+        }
       }
-      return saveRaw(rawText, config.rawCache);
+      const changed = output !== rawText;
+      const result = {
+        text: output, changed, rawChars, outChars: output.length, savedChars: rawChars - output.length,
+        rules: changed ? [...rules] : [], rawPath: changed ? rawPath : ''
+      };
+      if (ctx._subChunk) {
+        result.needsRawRecall = changed && needsRawRecall;
+      } else if (mode === 'smart') {
+        const chars = Math.max(0, output.length - maxChars);
+        let lines = 0;
+        if (output.length > maxLines) {
+          let count = output.endsWith('\n') ? 0 : 1;
+          for (let i = output.indexOf('\n'); i !== -1; i = output.indexOf('\n', i + 1)) count++;
+          lines = Math.max(0, count - maxLines);
+        }
+        if (chars || lines) result.budgetExceeded = { chars, lines, reason };
+      }
+      return result;
+    };
+    const unchanged = (reason = 'protected-input') => finish(rawText, reason);
+    if (mode === 'off') return unchanged();
+
+    // Code Mode protection: leave valid whole JSON byte-for-byte intact
+    if (ctx.preserveJson === true) {
+      try {
+        JSON.parse(rawText);
+        return unchanged('protected-json');
+      } catch {}
+    }
+
+    // Idempotency & foreign-plugin coexistence: never re-fold already-filtered outputs
+    if (DIFF_PREVIEW_RE.test(rawText)) return unchanged('already-filtered');
+    if (!ctx.allowRefold && detectAlreadyFiltered(rawText)) return unchanged('already-filtered');
+    if (hasSensitiveLayout(rawText, ctx.cmd)) return unchanged('protected-layout');
+
+    // Only the outermost call can persist the original, at most once even if a
+    // guard rejects a candidate. A disabled or failed write is not a raw link.
+    const recallLabel = (table, compound) => {
+      if (!rawInfo) {
+        rawInfo = noopSaveRaw();
+        if (ctx.persistRaw !== false && config.rawCache?.enabled !== false) {
+          try { rawInfo = saveRaw(rawText, config.rawCache) || rawInfo; } catch {}
+        }
+      }
+      rawPath = rawInfo.path || '';
+      if (!rawPath) return (rawInfo.skippedReason && formatRecall(rawInfo)) || (compound ? 'raw unavailable' : '');
+      if (table && !rawInfo.truncated) return `full raw JSON: ${rawPath}`;
+      return formatRecall(rawInfo) || defaultFormatRecall(rawInfo);
+    };
+
+    // One budget path for tables, stitched sections and ordinary logs. Child
+    // chunks can flag loss, but never create their own file, marker or preview.
+    const budgetLines = (lines, { table = false, compound = false, diff = false } = {}) => {
+      if (mode !== 'smart' || ctx._subChunk) return lines;
+      const trailing = !table && lines.at(-1) === '';
+      const body = trailing ? lines.slice(0, -1) : lines;
+      const chars = body.reduce((n, line) => n + line.length + 1, hadTrailingNewline ? 0 : -1);
+      const canFold = diff ? allow('diff-budget') && body.length >= 10 : body.length >= 3;
+      const over = (extra, cost) => body.length + extra > maxLines || chars + cost > maxChars;
+      if (!needsRawRecall && !(canFold && over(0, 0))) return lines;
+      const label = recallLabel(table, compound);
+      if (rawPath) rawLabel = label;
+      const note = label ? ` — ${label}` : '';
+      if (canFold && over(label ? 1 : 0, label ? label.length + 3 : 0)) {
+        const folded = diff
+          ? foldDiffToBudget(body, rules, { maxChars, maxLines, recallNote: label, allow })
+          : foldMiddleToBudget(body, rules, {
+              maxLines, maxChars, anomalies, patterns, isTable: table, hadTrailingNewline,
+              recallChars: label ? label.length + 3 : 0,
+              makeMarker: omitted => `  ... (${omitted} middle ${table ? 'table rows' : 'lines'} omitted${note})`
+            });
+        if (folded) return trailing ? [...folded, ''] : folded;
+      }
+      if (needsRawRecall && label) {
+        const marked = [...body, `[${label}]`];
+        return trailing ? [...marked, ''] : marked;
+      }
+      rawPath = '';
+      return lines;
     };
 
     // Phase 2a: ANSI, opt-in hidden-unicode, \r progress
@@ -90,73 +173,38 @@ export function createEngine(config = {}, deps = {}) {
         text = revealed;
       }
     }
-    if (allow('cr-progress') && text.includes('\r')) {
-      const normalized = text
-        .replace(/\r\n/g, '\n')
-        .split('\n')
-        .map((line) => {
-          if (!line.includes('\r')) return line;
-          const segs = line.split('\r');
-          for (let i = segs.length - 1; i >= 0; i--) {
-            if (segs[i].length > 0) return segs[i];
-          }
-          return '';
-        })
-        .join('\n');
-      if (normalized.length !== text.length) {
-        rules.add('cr-progress');
-        text = normalized;
+    if (text.includes('\r')) {
+      if (classifyContent(text, ctx).hasDiffMarkers) return unchanged();
+      if (mode === 'smart' && allow('cr-progress')) {
+        const normalized = foldCarriageReturns(text);
+        // CRLF has already been consumed; any remaining CR is an unknown frame.
+        if (normalized.includes('\r')) return unchanged();
+        if (normalized !== text) {
+          rules.add('cr-progress');
+          text = normalized;
+        }
+      } else if (/\r(?!\n)/.test(text)) {
+        return unchanged();
       }
     }
 
     // Phase 2b: Pure JSON fast path
-    const jsonBudget = Number(ctx.maxChars ?? config.budgets?.maxChars) || 24000;
     const pureJ = tryCompactJsonBlock(text, mode, allow, { maxChars: jsonBudget });
     if (pureJ) {
       rules.add(pureJ.kind);
       let body = pureJ.text;
       if (pureJ.kind === 'json-table') {
         if (allow('url-prefix')) body = foldRepeatedUrlPrefix(body, rules);
-        const rawInfo = persistRecall();
-        rawPath = rawInfo.path;
-        const recallLabel = rawInfo.truncated ? formatRecall(rawInfo) : rawPath ? `full raw JSON: ${rawPath}` : '';
-        const tLines = body.split('\n');
-        const maxLines = allow('head-tail-fold') ? (Number(ctx.maxLines ?? config.budgets?.maxLines) || 400) : Infinity;
-        const maxChars = allow('char-budget') ? (Number(ctx.maxChars ?? config.budgets?.maxChars) || 24000) : Infinity;
-        const recallNote = recallLabel ? ` — ${recallLabel}` : '';
-        const foldedTbl =
-          Number.isFinite(maxLines) || Number.isFinite(maxChars)
-            ? foldMiddleToBudget(tLines, rules, {
-                maxLines,
-                maxChars,
-                isTable: true,
-                makeMarker: (omitted) => `  ... (${omitted} middle table rows omitted${recallNote})`
-              })
-            : null;
-        if (foldedTbl) {
-          if (!allow('char-budget')) rules.delete('char-budget');
-          body = foldedTbl.join('\n');
-        } else if (recallLabel) {
-          body += `\n[${recallLabel}]`;
-        }
+        needsRawRecall = true;
+        body = budgetLines(body.split('\n'), { table: true }).join('\n');
       }
       const candidate = body + (hadTrailingNewline ? '\n' : '');
       const guard = enforcePostGuards(rawText, candidate, {
         mustStayValidJson: pureJ.kind === 'json-compact',
         hadRules: rules.size > 0
       });
-      if (!guard.ok) {
-        return { text: rawText, changed: false, rawChars, outChars: rawChars, savedChars: 0, rules: [], rawPath: '' };
-      }
-      return {
-        text: guard.text,
-        changed: true,
-        rawChars,
-        outChars: guard.text.length,
-        savedChars: rawChars - guard.text.length,
-        rules: [...rules],
-        rawPath
-      };
+      if (!guard.ok) return unchanged(guard.reason);
+      return finish(guard.text, pureJ.kind === 'json-table' ? 'table-context' : 'protected-json');
     }
 
     // Already-folded outfold JSON table / summary — preserve intact even when allowRefold=true
@@ -164,22 +212,17 @@ export function createEngine(config = {}, deps = {}) {
       (text.startsWith('[') || text.startsWith('{')) &&
       /(?:^|\n)\[JSON[^\n\]]* -> (?:TSV|summary):/.test(text.slice(0, 4096))
     ) {
-      return { text: rawText, changed: false, rawChars, outChars: rawChars, savedChars: 0, rules: [], rawPath: '' };
+      return unchanged();
     }
 
     // Phase 1: Classify non-JSON content
     const cls = classifyContent(text, ctx);
-    // Preserve valid whole JSON untouched when tryCompactJsonBlock left it as-is:
-    // - in `lossless` mode: never let text dictionaries (`url-prefix`, `val-dict`) break JSON syntax
-    // - in `smart` mode: preserve compact single-line JSON that fits under budget
+    // A table veto or insufficient savings must not expose JSON to text rules.
     if (cls.looksJson) {
-      const trimmedJson = text.trim();
-      if (mode === 'lossless' || !trimmedJson.includes('\n')) {
-        try {
-          JSON.parse(trimmedJson);
-          return { text: rawText, changed: false, rawChars, outChars: rawChars, savedChars: 0, rules: [], rawPath: '' };
-        } catch {}
-      }
+      try {
+        JSON.parse(text.trim());
+        return unchanged('protected-json');
+      } catch {}
     }
 
     // Phase 1b: Compound multi-section & mixed-diff segmentation
@@ -216,78 +259,51 @@ export function createEngine(config = {}, deps = {}) {
       }
 
       if (chunks && chunks.length >= 2) {
+        const gitIds = mode === 'smart' && allow('git-log') && text.includes('commit ') ? gitLogShortIds(rawLines) : undefined;
         const stitched = [];
-        let anySubChanged = false;
         for (const ch of chunks) {
           if (ch.hdr !== null) stitched.push(ch.hdr);
           if (ch.body.length > 0) {
             const sub = process(ch.body, {
               ...ctx,
+              _gitIds: gitIds,
               _subChunk: true,
               persistRaw: false,
               maxLines: Infinity,
               maxChars: Infinity
             });
             if (sub.changed) {
-              anySubChanged = true;
+              if (sub.needsRawRecall) needsRawRecall = true;
               for (const r of sub.rules) rules.add(r);
             }
             stitched.push(sub.text);
           }
         }
-        if (anySubChanged) {
-          let mergedLines = stitched.join('\n').split('\n');
-          if (mode === 'smart') {
-            const canLineFold = allow('head-tail-fold');
-            const canCharFold = allow('char-budget');
-            const maxLines = canLineFold ? (Number(ctx.maxLines ?? config.budgets?.maxLines) || 400) : Infinity;
-            const maxChars = canCharFold ? (Number(ctx.maxChars ?? config.budgets?.maxChars) || 24000) : Infinity;
-            let preChars = 0;
-            for (const l of mergedLines) preChars += l.length + 1;
-            if ((canLineFold && mergedLines.length > maxLines) || (canCharFold && mergedLines.length >= 6 && preChars > maxChars)) {
-              const rawInfo = persistRecall();
-              rawPath = rawInfo.path;
-              const recallLabel = formatRecall(rawInfo);
-              const recallNote = recallLabel ? ` — ${recallLabel}` : '';
-              const foldedMid = foldMiddleToBudget(mergedLines, rules, {
-                maxLines,
-                maxChars,
-                makeMarker: (omitted) => `  ... (${omitted} middle lines omitted${recallNote})`
-              });
-              if (foldedMid) mergedLines = foldedMid;
-            }
-          }
-          let candidate = mergedLines.join('\n');
-          if (hadTrailingNewline && !candidate.endsWith('\n')) candidate += '\n';
-          const guard = enforcePostGuards(rawText, candidate, { isDiff: cls.hasDiffMarkers, hadRules: rules.size > 0 });
-          if (guard.ok) {
-            return {
-              text: guard.text,
-              changed: true,
-              rawChars,
-              outChars: guard.text.length,
-              savedChars: rawChars - guard.text.length,
-              rules: [...rules],
-              rawPath
-            };
-          }
-        }
+        // Never re-parse independent commands as a single git log or table, even
+        // when their individual transformations all declined the input.
+        const merged = budgetLines(stitched.join('\n').split('\n'), { compound: true });
+        let candidate = merged.join('\n');
+        if (hadTrailingNewline && !candidate.endsWith('\n')) candidate += '\n';
+        const guard = enforcePostGuards(rawText, candidate, { isDiff: cls.hasDiffMarkers, hadRules: rules.size > 0 });
+        if (guard.ok) return finish(guard.text, 'section-context');
+        return unchanged(guard.reason);
       }
     }
 
     const isDiff = cls.isDiff;
+    if (isDiff && mode === 'lossless') return unchanged('diff-integrity');
 
-    // Embedded JSON blocks (multiline + single-line >=240B)
-    if (
-      !isDiff &&
-      (allow('embedded-json') || (mode === 'smart' && allow('json-table'))) &&
-      (text.includes('{') || text.includes('['))
-    ) {
+    // Handle JSON records before path, literal or symbol dictionaries can rewrite them.
+    let jsonBaseline;
+    if (!isDiff && (text.includes('{') || text.includes('['))) {
       const emb = compactEmbeddedJsonBlocks(text, mode, allow);
       if (emb.changed) {
-        rules.add(emb.usedTable ? 'json-table' : 'embedded-json');
+        for (const rule of emb.rules) rules.add(rule);
         if (emb.usedTable) needsRawRecall = true;
         text = emb.text;
+      }
+      if (emb.protectedJson.length) {
+        jsonBaseline = { text, rules: [...rules], needsRawRecall, blocks: emb.protectedJson };
       }
     }
 
@@ -299,6 +315,18 @@ export function createEngine(config = {}, deps = {}) {
     if (!isDiff && allow('url-prefix')) text = foldRepeatedUrlPrefix(text, rules);
 
     let lines = text.split('\n');
+
+    // Budget real hunks before repeat-lines, dictionaries or other log rules.
+    // Only a labelled, non-applicable preview can bypass the patch guard.
+    if (isDiff && (text.length > maxChars || lines.length - Number(hadTrailingNewline) > maxLines)) {
+      const preview = budgetLines(lines, { diff: true });
+      if (!rules.has('diff-budget')) return unchanged('diff-integrity');
+      const guard = enforcePostGuards(rawText, preview.join('\n'), {
+        isDiff: true, hadRules: true, allowDiffBudget: true
+      });
+      return guard.ok ? finish(guard.text, 'diff-integrity') : unchanged(guard.reason);
+    }
+
     if (isDiff && allow('diff-hdr')) lines = foldDiffHeaders(lines, rules, allow);
 
     // Smart disasm opcode stripping before col-padding
@@ -316,13 +344,12 @@ export function createEngine(config = {}, deps = {}) {
       if (allow('iso-log-hdr')) lines = foldIsoLogHeaders(lines, rules);
       if (allow('access-log-hdr')) lines = foldAccessLogHeaders(lines, rules);
       if (allow('struct-table')) lines = foldStructRecords(lines, rules);
-      if (allow('json-compact')) lines = compactNdjsonLines(lines, rules);
       const isHugeStructuredLog =
         (rules.has('logcat-hdr') || rules.has('iso-log-hdr') || rules.has('access-log-hdr') || rules.has('struct-table')) && lines.length > 4000;
       if (!isHugeStructuredLog) {
         if (allow('csv-dict')) lines = foldDelimitedTableDict(lines, rules);
         if (allow('git-log')) {
-          const gl = foldGitLog(lines, rules, mode);
+          const gl = foldGitLog(lines, rules, mode, ctx._gitIds);
           if (gl.folded) {
             lines = gl.lines;
             if (gl.usedSmart) needsRawRecall = true;
@@ -401,15 +428,14 @@ export function createEngine(config = {}, deps = {}) {
         }
       }
       if (mode === 'smart') {
-        if (allow('long-blob') && cur.length > 1800 && !/\s/.test(cur.slice(0, 200))) {
-          rules.add('long-blob');
+        const blob = allow('long-blob') && cur.length > 1800 && !/\s/.test(cur.slice(0, 200));
+        if (blob || (allow('long-line') && cur.length > 4000)) {
+          if (isDiagnosticLine(cur, patterns)) return cur;
+          const folded = blob ? foldLongLine(cur, 320, 120) : foldLongLine(cur, 1200, 600);
+          if (folded === null) return cur;
+          rules.add(blob ? 'long-blob' : 'long-line');
           needsRawRecall = true;
-          return `${cur.slice(0, 320)} ... [${cur.length - 440} chars omitted] ... ${cur.slice(-120)}`;
-        }
-        if (allow('long-line') && cur.length > 4000) {
-          rules.add('long-line');
-          needsRawRecall = true;
-          return `${cur.slice(0, 1200)} ... [${cur.length - 1800} chars omitted] ... ${cur.slice(-600)}`;
+          return folded;
         }
       }
       return cur;
@@ -556,7 +582,6 @@ export function createEngine(config = {}, deps = {}) {
         }
       }
       if (allow('array-rle')) lines = rleRepeatedArrayLiterals(lines, rules);
-      runSmartFold(allow('ndjson-table'), foldNdjsonTables, true);
       runSmartFold(allow('xml-table'), foldXmlTables, !isDiff);
       runSmartFold(allow('numeric-template'), foldNumericTemplates, !isDiff);
       if (
@@ -583,63 +608,23 @@ export function createEngine(config = {}, deps = {}) {
           if (Array.isArray(outCustom)) lines = outCustom;
         }
       }
-
-      if (!isDiff && allow('prefix-group')) lines = foldRepeatedLinePrefixes(lines, rules);
-
-      // Context budget middle-folding
-      const hasTrailingEmpty = lines.length > 0 && lines[lines.length - 1] === '';
-      const effLines = hasTrailingEmpty ? lines.slice(0, -1) : lines;
-      const canLineFold = allow('head-tail-fold');
-      const canCharFold = allow('char-budget');
-      const maxLines = canLineFold ? (Number(ctx.maxLines ?? config.budgets?.maxLines) || 400) : Infinity;
-      const maxChars = canCharFold ? (Number(ctx.maxChars ?? config.budgets?.maxChars) || 24000) : Infinity;
-
-      let preFoldChars = 0;
-      for (const l of effLines) preFoldChars += l.length + 1;
-
-      if (isDiff) {
-        if (allow('diff-budget') && preFoldChars > maxChars) {
-          const rawInfo = persistRecall();
-          rawPath = rawInfo.path;
-          const recallLabel = formatRecall(rawInfo);
-          const foldedDiff = foldDiffToBudget(effLines, rules, {
-            maxChars,
-            recallNote: recallLabel || ''
-          });
-          if (foldedDiff) {
-            lines = [...foldedDiff, ...(hasTrailingEmpty ? [''] : [])];
-          }
-        }
-      } else if ((canLineFold && effLines.length > maxLines) || (canCharFold && effLines.length >= 6 && preFoldChars > maxChars)) {
-        const rawInfo = persistRecall();
-        rawPath = rawInfo.path;
-        const recallLabel = formatRecall(rawInfo);
-        const recallNote = recallLabel ? ` — ${recallLabel}` : '';
-        const foldedMid = foldMiddleToBudget(effLines, rules, {
-          maxLines,
-          maxChars,
-          anomalies: ctx.anomalies ?? config.anomalies,
-          patterns: ctx.patterns ?? config.patterns,
-          makeMarker: (omitted) => `  ... (${omitted} middle lines omitted${recallNote})`
-        });
-        if (foldedMid) {
-          if (!canCharFold) rules.delete('char-budget');
-          lines = [...foldedMid, ...(hasTrailingEmpty ? [''] : [])];
-        } else if (needsRawRecall && recallLabel) {
-          lines.push(`[${recallLabel}]`);
-        }
-      } else if (needsRawRecall) {
-        const rawInfo = persistRecall();
-        rawPath = rawInfo.path;
-        const recallLabel = formatRecall(rawInfo);
-        if (recallLabel) lines.push(`[${recallLabel}]`);
-      }
-    } else if (!isDiff && allow('prefix-group')) {
-      lines = foldRepeatedLinePrefixes(lines, rules);
     }
 
-    // Blank line collapsing
-    if (allow('blank-lines')) {
+    if (!isDiff && allow('prefix-group')) lines = foldRepeatedLinePrefixes(lines, rules);
+
+    // Keep validated JSON compaction, but discard conflicting text rewrites.
+    // An explicit smart budget may still surface or omit whole log records.
+    if (jsonBaseline && !keepsJsonBlocks(lines.join('\n'), jsonBaseline.blocks)) {
+      lines = jsonBaseline.text.split('\n');
+      rules.clear();
+      for (const rule of jsonBaseline.rules) rules.add(rule);
+      needsRawRecall = jsonBaseline.needsRawRecall;
+    }
+
+    if (!isDiff) lines = budgetLines(lines);
+
+    // Empty rows in generated tables are data, not padding.
+    if (allow('blank-lines') && !rules.has('ndjson-table') && !rules.has('json-table')) {
       const finalLines = [];
       let blankRun = 0;
       for (const line of lines) {
@@ -659,7 +644,7 @@ export function createEngine(config = {}, deps = {}) {
     if (hadTrailingNewline && !candidate.endsWith('\n')) candidate += '\n';
 
     // Phase 4: Post-guards
-    const guard = enforcePostGuards(rawText, candidate, { isDiff, hadRules: rules.size > 0, allowDiffBudget: rules.has('diff-budget') });
+    const guard = enforcePostGuards(rawText, candidate, { isDiff, hadRules: rules.size > 0 });
     const saveCrossWindow = (finalText) => {
       if (
         allow('cross-output-dedup') &&
@@ -675,18 +660,10 @@ export function createEngine(config = {}, deps = {}) {
     };
     if (!guard.ok) {
       saveCrossWindow(rawText);
-      return { text: rawText, changed: false, rawChars, outChars: rawChars, savedChars: 0, rules: [], rawPath: '' };
+      return unchanged(guard.reason);
     }
     saveCrossWindow(guard.text);
-    return {
-      text: guard.text,
-      changed: true,
-      rawChars,
-      outChars: guard.text.length,
-      savedChars: rawChars - guard.text.length,
-      rules: [...rules],
-      rawPath
-    };
+    return finish(guard.text, isDiff ? 'diff-integrity' : 'intact-lines');
   }
 
   return { process };

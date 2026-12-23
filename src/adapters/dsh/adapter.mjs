@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { IS_WIN, resolveHome, resolveRuntimePaths } from '../../config/paths.mjs';
-import { findExecutable } from '../runtime.mjs';
+import { delegateMatchesRuntime, findExecutable } from '../runtime.mjs';
 
 const PATCH_START = '# outfold:start';
 const PATCH_END = '# outfold:end';
@@ -23,43 +23,12 @@ function expandHome(p, home) {
 }
 
 function buildDshDelegate(runtimeDir, version) {
-  const engineUrl = pathToFileURL(path.join(runtimeDir, 'src', 'core', 'engine.mjs')).href;
-  const cfgUrl = pathToFileURL(path.join(runtimeDir, 'src', 'config', 'loader.mjs')).href;
-  const pathsUrl = pathToFileURL(path.join(runtimeDir, 'src', 'config', 'paths.mjs')).href;
-  const policyUrl = pathToFileURL(path.join(runtimeDir, 'src', 'policy', 'tool-policy.mjs')).href;
-  const storageUrl = pathToFileURL(path.join(runtimeDir, 'src', 'storage', 'index.mjs')).href;
+  const postUrl = pathToFileURL(path.join(runtimeDir, 'src', 'adapters', 'post-filter.mjs')).href;
 
   return `// Thin outfold v${version} Cordis plugin delegate for DeepSeek Harness (dsh).
 // Lazy-loads shared runtime inside try/catch so missing/stale files always fail open.
 export const name = 'outfold';
 export const inject = ['tools'];
-
-let runtimePromise = null;
-function loadRuntime() {
-  if (!runtimePromise) {
-    runtimePromise = Promise.all([
-      import(${JSON.stringify(cfgUrl)}),
-      import(${JSON.stringify(pathsUrl)}),
-      import(${JSON.stringify(engineUrl)}),
-      import(${JSON.stringify(policyUrl)}),
-      import(${JSON.stringify(storageUrl)})
-    ])
-      .then(([cfgMod, pathsMod, engineMod, policyMod, storageMod]) => ({
-        loadConfig: cfgMod.loadConfig,
-        HOME: pathsMod.HOME,
-        createEngine: engineMod.createEngine,
-        evaluateToolPolicy: policyMod.evaluateToolPolicy,
-        formatRecallLabel: storageMod.formatRecallLabel,
-        recordStat: storageMod.recordStat,
-        saveRawOutput: storageMod.saveRawOutput
-      }))
-      .catch(() => {
-        runtimePromise = null;
-        return null;
-      });
-  }
-  return runtimePromise;
-}
 
 export function apply(ctx) {
   if (!ctx || typeof ctx.on !== 'function') return;
@@ -69,55 +38,18 @@ export function apply(ctx) {
       if (!decision || decision.kind !== 'accept' || Object.hasOwn(decision, 'value')) return decision;
       if (result?.isError || exec?.parent !== undefined) return decision;
 
-      const rt = await loadRuntime();
-      if (!rt) return decision;
-      const cfg = rt.loadConfig({ host: 'dsh' });
-      if (cfg.mode === 'off') return decision;
-
-      const toolName = String(exec?.name || '');
-      if (!rt.evaluateToolPolicy({ toolName, config: cfg }).allow) return decision;
-
       const content = decision.content ?? result?.content;
-      if (!Array.isArray(content) || !content.length) return decision;
-
-      let idx = -1;
-      let raw = '';
-      for (let i = 0; i < content.length; i++) {
-        const b = content[i];
-        if (b?.type === 'text' && typeof b.text === 'string' && b.text.length > raw.length) {
-          idx = i;
-          raw = b.text;
-        }
-      }
-      if (idx === -1 || raw.length < 32) return decision;
-
+      if (!Array.isArray(content)) return decision;
+      const { selectText, filterText } = await import(${JSON.stringify(postUrl)});
+      const primary = selectText(content);
+      if (!primary || primary.index === -1) return decision;
       const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
       const cmd = String(args.command ?? args.cmd ?? args.pattern ?? args.path ?? '').slice(0, 140);
-      const engine = rt.createEngine(cfg, {
-        homeDir: rt.HOME,
-        saveRaw: rt.saveRawOutput,
-        formatRecallLabel: rt.formatRecallLabel
-      });
-      const res = engine.process(raw, { cmd });
-      rt.recordStat({
-        host: 'dsh',
-        mode: cfg.mode,
-        tool: toolName || 'unknown',
-        rawChars: res.rawChars,
-        outChars: res.outChars,
-        savedChars: res.savedChars,
-        rules: res.rules,
-        cmd,
-        rawText: raw,
-        cleanedText: res.text
-      });
-      if (!res.changed) return decision;
-
+      const text = filterText('dsh', exec?.name, args, primary.text, cmd);
+      if (!text) return decision;
       const nextContent = [...content];
-      nextContent[idx] = { ...nextContent[idx], text: res.text };
-      return decision.additionalContexts
-        ? { kind: 'accept', content: nextContent, additionalContexts: decision.additionalContexts }
-        : { kind: 'accept', content: nextContent };
+      nextContent[primary.index] = { ...nextContent[primary.index], text };
+      return { ...decision, content: nextContent };
     } catch {
       return decision;
     }
@@ -260,7 +192,7 @@ export const dshAdapter = {
     const issues = [];
     if (!state.installed) return { ok: true, issues };
     const src = fs.existsSync(state.pluginFile) ? fs.readFileSync(state.pluginFile, 'utf8') : '';
-    if (!src.includes(pathToFileURL(runtimeDir).href.slice(0, 24))) {
+    if (!delegateMatchesRuntime(src, runtimeDir, 'src', 'adapters', 'post-filter.mjs')) {
       issues.push('delegate points to stale runtime path (run `outfold init`)');
     }
     if (!patchHasOutfold(state.patchFile)) {

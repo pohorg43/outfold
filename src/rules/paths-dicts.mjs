@@ -2,6 +2,8 @@
  * Category: paths_dicts (9 reversible dictionary & grouping rules). Pure zero-IO.
  */
 
+import { safePrefixEnd } from './terminal.mjs';
+
 /**
  * Finds up to two deep repeated directory prefixes (`$P` and `$P2`, absolute OR relative, POSIX, `file:///`, or Windows `\`)
  * and folds them reversibly with a legend line.
@@ -996,7 +998,7 @@ export function foldSearchResults(lines, rules, ctx = {}) {
       let hdr = l;
       const qm = l.match(QUERY_HDR_RE);
       if (qm && l.length > 100 && qm[2].length > 64 && !qm[2].endsWith('…')) {
-        hdr = `${qm[1]}${qm[2].slice(0, 61).trimEnd()}…${qm[3] || ''}`;
+        hdr = `${qm[1]}${qm[2].slice(0, safePrefixEnd(qm[2], 61)).trimEnd()}…${qm[3] || ''}`;
       }
       cur = { header: hdr, body: [] };
     } else {

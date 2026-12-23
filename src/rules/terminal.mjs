@@ -6,6 +6,85 @@ export const ANSI_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\
 
 export const DIVIDER_RE = /^([ \t]*(?:\d+[:|][ \t]*)?[|+]?[ \t]*)([-=_*─═~]{12,})([|+]?)$/;
 
+// A two-unit lookahead sees one whole code point, or the low surrogate of a split pair.
+const CONTINUATION_RE = /^[\udc00-\udfff\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\u200d]/u;
+
+function continuesCharacter(line, index) {
+  if (line.charCodeAt(index) < 0xa0) return false; // ASCII and C1 controls always start a new unit.
+  return line[index - 1] === '\u200d' || CONTINUATION_RE.test(line.slice(index, index + 2));
+}
+
+function safeCuts(line, head, right) {
+  // Shrink the retained ends. Back up before checking CSI, advance after it, so
+  // even a combining mark following an escape cannot move a cut inside it.
+  while (head > 0 && continuesCharacter(line, head)) head--;
+
+  // ANSI stripping may be disabled. Only complete 7/8-bit CSI is unambiguous.
+  // Stop previews before unknown controls (e.g. OSC) and never guess a tail.
+  for (const match of line.matchAll(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|[\x1b\x80-\x9f]/g)) {
+    if (match[0].length === 1) {
+      if (right < line.length) return null;
+      head = Math.min(head, match.index);
+      break;
+    }
+    const end = match.index + match[0].length;
+    if (match.index < head && head < end) head = match.index;
+    if (match.index < right && right < end) right = end;
+  }
+
+  while (right < line.length && continuesCharacter(line, right)) right++;
+  return { head, right };
+}
+
+export function safePrefixEnd(text, end) {
+  return text.length <= end ? text.length : safeCuts(text, end, text.length).head;
+}
+
+// Keep both identifiers and the match in long diagnostic windows. Retain whole
+// characters/control sequences and mark gaps, not pseudo byte counts.
+export function diagnosticPreview(line, focus = 0) {
+  if (line.length <= 220) return line;
+  const start = Math.min(Math.max(56, focus - 16), line.length - 152);
+  const left = safeCuts(line, 56, start);
+  const right = safeCuts(line, start + 108, line.length - 44);
+  if (!left || !right) return line.slice(0, safePrefixEnd(line, 208)) + '…';
+  const middle = line.slice(left.right, right.head);
+  return line.slice(0, left.head) + (left.head < left.right ? '…' : '') + middle +
+    (right.head < right.right ? '…' : '') + line.slice(right.right);
+}
+
+export function foldLongLine(line, headLength, tailLength) {
+  const cuts = safeCuts(line, headLength, line.length - tailLength);
+  if (!cuts) return null;
+  const { head, right } = cuts;
+  return `${line.slice(0, head)} ... [${right - head} chars omitted] ... ${line.slice(right)}`;
+}
+
+// Only discard earlier frames of one monotonically advancing percentage.
+// A different task, a reset or an unrecognised frame may carry diagnostics.
+const PROGRESS_FRAME_RE = /^[ \t]*(?:(progress|downloading|uploading|(?:remote: )?(?:counting|compressing|receiving|writing) objects|(?:remote: )?resolving deltas):?[ \t]+)?(\d{1,2}|100)%(?:[ \t]+\((\d+)\/(\d+)\))?(,.*|[ \t]*)$/i;
+
+export function foldCarriageReturns(text) {
+  const normalized = text.replace(/\r\n/g, '\n');
+  if (!normalized.includes('\r')) return normalized;
+  return normalized.split('\n').map((line) => {
+    if (!line.includes('\r')) return line;
+    const frames = line.replace(/^\r|\r$/g, '').split('\r');
+    if (frames.length < 2) return line;
+    let prev;
+    for (let i = 0; i < frames.length; i++) {
+      const frame = PROGRESS_FRAME_RE.exec(frames[i]);
+      if (!frame) return line;
+      // Git may append throughput or a completion message. Keep it, but never
+      // discard a suffix or interpret an incomplete transfer as a final count.
+      if (frame[5].startsWith(',') && (i !== frames.length - 1 || frame[2] !== '100' || !frame[4] || frame[3] !== frame[4])) return line;
+      if (prev && (frame[1] !== prev[1] || +frame[2] < +prev[2] || +frame[3] < +prev[3] || frame[4] !== prev[4])) return line;
+      prev = frame;
+    }
+    return frames[frames.length - 1];
+  }).join('\n');
+}
+
 export function trimTrailingHorizWs(line) {
   let end = line.length;
   while (end > 0) {
