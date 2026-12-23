@@ -2,6 +2,10 @@
  * Category: budgets (5 context budget, middle-fold, blob & array-RLE rules). Pure zero-IO.
  */
 
+import { diagnosticPreview, safePrefixEnd } from './terminal.mjs';
+import { foldDiffHeaders } from './paths-dicts.mjs';
+import { tableErrorRows } from './table-diagnostics.mjs';
+
 export function rleRepeatedArrayLiterals(lines, rules) {
   // Compresses runs of >=12 identical primitive literals (e.g. "0, 0, 0, ..." / "None, None, ...")
   // AND >=8 repeated JVM/Kotlin/TS parameter type tokens (e.g. `javap` Kotlin data-class `copy(long, long, ...)`).
@@ -213,7 +217,8 @@ function buildOmittedMiddleIndex(midLines, effLines, startLineOffset = 0) {
     const lastCh = l.charCodeAt(l.length - 1);
     if (lastCh !== 58 && lastCh !== 93 && !l.startsWith('DUMP ')) continue; // ':' | ']' | 'DUMP '
     if (SEC_HDR_RE.test(l)) {
-      const label = l.trim().slice(0, 56);
+      const trimmed = l.trim();
+      const label = trimmed.slice(0, safePrefixEnd(trimmed, 56));
       sections.push(`${label} (L${startLineOffset + i + 1})`);
     }
   }
@@ -228,7 +233,7 @@ function buildOmittedMiddleIndex(midLines, effLines, startLineOffset = 0) {
 // Gradle/JVM/Python/Node/C++ crashes & sanitizers, POSIX errno, network/K8s, non-zero exit codes).
 const OMITTED_ERROR_PATTERNS = [
   /^\s*(?:[eE]:\s|[EF]\/[^\s:]{1,48}:|\[(?:E|e|ERR|ERROR|FATAL|CRIT|CRITICAL|FAIL|FAILED)\](?:\s|:|$)|(?:npm|pnpm|yarn)?\s*ERR!|(?:ERROR|FATAL|CRITICAL|SEVERE|PANIC|FAIL|FAILED|✖|✗|✘|--- FAIL:|not ok \d+)\b|(?:(?:\d{2}-\d{2}\s+)?(?:\d{2}:\d{2}:)?\d{2}\.\d{3}\s+(?:\d+\s+){0,2}[EFA](?:\/|\s)))/,
-  /(?:^|\s)(?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+\[?(?:ERROR|FATAL|CRITICAL|SEVERE|PANIC|ERR)\]?(?:\s|:)/,
+  /(?:^|\s)(?:(?:\d{4}-\d{2}-\d{2}[T ])?(?:\d{2}:\d{2}:)?\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+(?:\|\s*)?\[?(?:ERROR|FATAL|CRITICAL|SEVERE|PANIC|ERR)\]?(?:\s|:)|(?:ERROR|FATAL|CRITICAL|SEVERE|PANIC):\s)/,
   /(?:^|\s)(?:level|lvl|severity)=(?:"|')?(?:error|err|fatal|critical|panic)(?:"|')?(?:\s|$)|"(?:level|severity)"\s*:\s*"(?:error|err|fatal|critical|panic)"/i,
   /(?:^|\s)(?:error(?:\[[A-Z0-9]+\])?:|error\s+(?:TS|CS|MSB|LNK|C)\d+:|fatal(?:\s+error)?:|ld:\s+error:|CMake Error\b|make(?:\[\d+\])?:\s+\*\*\*|ninja:\s+build stopped|BUILD FAILED|FAILURE:|Caused by:)/,
   /\b(?:undefined reference to|multiple definition of|unresolved external symbol|Cannot find module|Module not found|Failed to compile|Compilation failed)\b/,
@@ -245,11 +250,12 @@ const OMITTED_WARN_PATTERNS = [
   /(?:^|\s)(?:level|lvl|severity)=(?:"|')?(?:warn|warning)(?:"|')?(?:\s|$)|"(?:level|severity)"\s*:\s*"(?:warn|warning)"/i
 ];
 
-function matchesOmittedError(line) {
-  for (let i = 0; i < OMITTED_ERROR_PATTERNS.length; i++) {
-    if (OMITTED_ERROR_PATTERNS[i].test(line)) return true;
+function errorOffset(line) {
+  for (const pattern of OMITTED_ERROR_PATTERNS) {
+    const index = line.search(pattern);
+    if (index >= 0) return index;
   }
-  return false;
+  return -1;
 }
 
 function matchesOmittedWarn(line) {
@@ -283,14 +289,19 @@ export function compileUserPatterns(list = []) {
   return out;
 }
 
-function matchesCompiled(compiled, line, lowerLine) {
-  for (let i = 0; i < compiled.length; i++) {
-    const p = compiled[i];
-    if (p.type === 'literal') {
-      if (lowerLine.includes(p.needle)) return true;
-    } else if (p.re.test(line)) {
-      return true;
-    }
+function patternOffset(compiled, line, lowerLine) {
+  for (const p of compiled) {
+    const index = p.type === 'literal' ? lowerLine.indexOf(p.needle) : line.search(p.re);
+    if (index >= 0) return index;
+  }
+  return -1;
+}
+
+// Don't let an earlier long-line fold remove the evidence before the budget scan.
+export function isDiagnosticLine(line, patterns) {
+  if (errorOffset(stripZeroJsonDiagFields(line)) >= 0 || matchesOmittedWarn(line)) return true;
+  for (const list of [patterns?.error, patterns?.warn, patterns?.surface]) {
+    if (list?.length && patternOffset(compileUserPatterns(list), line, line.toLowerCase()) >= 0) return true;
   }
   return false;
 }
@@ -310,7 +321,7 @@ const NUM_TOKEN_RE =
 const DIVIDER_ONLY_RE = /^\s*[-=_*─═]{4,}\s*$/;
 
 const OUTFOLD_SYNTHETIC_LINE_RE =
-  /^(?:\s*\.\.\.\s*\(|\[(?:NDJSON|JSON|XML|prefix|csv-dict|tsv-dict|git-log|logcat|iso-log|syslog|access-log|numeric-template|ls:|diff-budget|full output|full raw|partial raw|raw cache|\$[PUSVC]))/;
+  /^(?:\s*\.\.\.\s*\(|\[(?:records |NDJSON|JSON|XML|prefix|csv-dict|tsv-dict|git-log|logcat|iso-log|syslog|access-log|numeric-template|ls:|diff-budget|full output|full raw|partial raw|raw cache|\$[PUSVC]))/;
 
 const PREFIX_GROUP_HDR_RE = /^\[prefix \((\d+) lines\) \| (.+)\]$/;
 
@@ -464,351 +475,468 @@ function appendOmittedSummaryNote(marker, note) {
   return marker.endsWith(')') ? `${marker.slice(0, -1)}; ${note})` : `${marker} (${note})`;
 }
 
-/**
- * Scans omitted middle lines for diagnostic errors/warnings, numeric outliers, and rare rows.
- * - Surfaces up to 3 compact error windows (nearest enclosing header + preceding clue + ±1 context).
- * - When budget remains, also surfaces up to 2 numeric IQR spikes and 2 rare rows.
- * - If none match, annotates honestly (`pattern scan: 0 error/warn hits`).
- */
-function summarizeAndSurfaceOmitted(midLines, startLineOffset, { isTable = false, anomalies = {}, patterns = {} } = {}) {
-  if (isTable || !midLines || midLines.length < 4) return { note: '', surfaced: [] };
-
+// Scan the actual gap, even for tables, small gaps or logs with a section index.
+// A cluster describes proximity, not equivalence: nearby errors may be unrelated.
+function summarizeAndSurfaceOmitted(mid, start, { isTable, tableRows, anomalies, patterns, room }) {
   const maxErrors = Math.max(0, Number(anomalies?.maxErrors ?? 5));
   const maxSpikes = Math.max(0, Number(anomalies?.maxSpikes ?? 3));
   const maxRare = Math.max(0, Number(anomalies?.maxRare ?? 3));
   const maxSurface = Math.max(0, Number(anomalies?.maxSurface ?? 5));
   const maxSurfaceChars = Math.max(0, Number(anomalies?.maxChars ?? 1600));
-
   const userErrors = compileUserPatterns(patterns?.error);
   const userWarns = compileUserPatterns(patterns?.warn);
   const userSurface = compileUserPatterns(patterns?.surface);
   const userIgnore = compileUserPatterns(patterns?.ignore);
-
-  const errIdxs = [];
-  const surfaceIdxs = [];
+  const errors = new Map();
+  const custom = new Map();
+  const ignored = new Set();
   let warnCount = 0;
-  for (let i = 0; i < midLines.length; i++) {
-    const l = midLines[i];
-    if (!l || l.length < 4) continue;
-    if (PASSING_TEST_OK_RE.test(l)) continue;
-    const lower = userIgnore.length || userErrors.length || userWarns.length || userSurface.length ? l.toLowerCase() : '';
-    if (userIgnore.length && matchesCompiled(userIgnore, l, lower)) continue;
-    const scan = stripZeroJsonDiagFields(l);
-    if (matchesOmittedError(scan) || (userErrors.length && matchesCompiled(userErrors, l, lower))) {
-      errIdxs.push(i);
-    } else if (matchesOmittedWarn(scan) || (userWarns.length && matchesCompiled(userWarns, l, lower))) {
-      warnCount++;
+  let clusters = 0;
+  let last = -Infinity;
+  for (let i = 0; i < mid.length; i++) {
+    const line = mid[i];
+    const cell = tableRows.get(start + i);
+    if (!line || (cell === undefined && PASSING_TEST_OK_RE.test(line))) continue;
+    const lower = userIgnore.length || userErrors.length || userWarns.length || userSurface.length ? line.toLowerCase() : '';
+    if (patternOffset(userIgnore, line, lower) >= 0) {
+      ignored.add(i);
+      continue;
     }
-    if (userSurface.length && matchesCompiled(userSurface, l, lower)) {
-      surfaceIdxs.push(i);
+    // Only a typed status cell (or an explicit user pattern) can flag a TSV row.
+    const plain = !isTable && cell === undefined;
+    const scan = plain ? stripZeroJsonDiagFields(line) : '';
+    let focus = plain ? errorOffset(scan) : (cell ?? -1);
+    if (focus < 0) focus = patternOffset(userErrors, line, lower);
+    if (focus >= 0) {
+      if (i - last > 4) clusters++;
+      last = i;
+      errors.set(i, focus);
+    } else {
+      if ((plain && matchesOmittedWarn(scan)) || patternOffset(userWarns, line, lower) >= 0) warnCount++;
     }
+    const requested = patternOffset(userSurface, line, lower);
+    if (requested >= 0) custom.set(i, requested);
   }
 
-  const surfaced = [];
-  let usedChars = 0;
-  let surfacedBlocks = 0;
-  let surfacedCustom = 0;
-  let surfacedSpikes = 0;
-  let surfacedRare = 0;
-  const emitted = new Set();
-
-  const pushLine = (idx, prefix = '  │ ') => {
-    if (emitted.has(idx) || idx < 0 || idx >= midLines.length) return false;
-    const raw = midLines[idx].trim();
-    if (!raw) return false;
-    const clipped = raw.length > 220 ? `${raw.slice(0, 208)}…(+${raw.length - 208}B)` : raw;
-    const line = `${prefix}L${startLineOffset + idx + 1}: ${clipped}`;
-    if (usedChars + line.length + 1 > maxSurfaceChars) return false;
-    emitted.add(idx);
-    surfaced.push(line);
-    usedChars += line.length + 1;
+  const shown = new Map();
+  let used = 0;
+  const push = (idx, symbol, focus = 0, priority = false) => {
+    if (shown.has(idx) || ignored.has(idx) || !mid[idx] || used >= maxSurfaceChars) return false;
+    const raw = mid[idx];
+    const row = tableRows.has(start + idx);
+    const body = row ? raw : raw.trim();
+    if (!body) return false;
+    const offset = row ? focus : Math.max(0, focus - (raw.length - raw.trimStart().length));
+    const line = `  ${symbol} L${start + idx + 1}: ${diagnosticPreview(body, offset)}`;
+    const cost = line.length + 1;
+    if (used + cost > maxSurfaceChars) return false;
+    if (!priority && (used + cost > room.chars || shown.size >= room.lines)) return false;
+    shown.set(idx, line);
+    used += cost;
     return true;
   };
 
-  if (maxSurfaceChars > 0) {
-    // 1. Error clusters
-    let lastClusterIdx = -10;
-    for (const idx of errIdxs) {
-      if (idx - lastClusterIdx <= 4) continue;
-      if (surfacedBlocks >= maxErrors || usedChars >= maxSurfaceChars - 60) break;
-      lastClusterIdx = idx;
-
-      for (let h = idx - 1; h >= Math.max(0, idx - 40); h--) {
-        if (ENCLOSING_HDR_RE.test(midLines[h])) {
-          pushLine(h, '  ┌ ');
-          break;
-        }
+  // First and last, then distinct causes before further occurrences. Only after
+  // choosing the actual errors may their headers and neighboring clues use space.
+  const selected = [];
+  if (maxErrors && errors.size && maxSurfaceChars) {
+    const seen = new Set();
+    const repeats = [];
+    const first = errors.keys().next().value;
+    const choose = i => {
+      if (selected.length < maxErrors && push(i, '!', errors.get(i), true)) selected.push(i);
+    };
+    choose(first);
+    if (last !== first) choose(last);
+    for (const i of errors.keys()) {
+      if (selected.length >= maxErrors || used >= maxSurfaceChars) break;
+      const cause = mid[i].slice(errors.get(i)).trim();
+      if (!shown.has(i)) {
+        if (seen.has(cause)) repeats.push(i);
+        else choose(i);
       }
-      if (
-        idx > 0 &&
-        midLines[idx - 1].trim() &&
-        !OUTFOLD_SYNTHETIC_LINE_RE.test(midLines[idx - 1]) &&
-        !(userIgnore.length && matchesCompiled(userIgnore, midLines[idx - 1], midLines[idx - 1].toLowerCase()))
-      ) {
-        pushLine(idx - 1, '  │ ');
-      }
-      if (pushLine(idx, '  ! ')) {
-        surfacedBlocks++;
-        if (
-          idx + 1 < midLines.length &&
-          midLines[idx + 1].trim() &&
-          midLines[idx + 1].length <= 180 &&
-          !OUTFOLD_SYNTHETIC_LINE_RE.test(midLines[idx + 1]) &&
-          !(userIgnore.length && matchesCompiled(userIgnore, midLines[idx + 1], midLines[idx + 1].toLowerCase()))
-        ) {
-          pushLine(idx + 1, '  │ ');
-        }
-      }
+      seen.add(cause);
     }
-
-    // 2. Custom `patterns.surface` hits
-    if (maxSurface > 0 && surfaceIdxs.length > 0 && usedChars < maxSurfaceChars - 60) {
-      for (const idx of surfaceIdxs) {
-        if (surfacedCustom >= maxSurface || usedChars >= maxSurfaceChars - 60) break;
-        if (pushLine(idx, '  > ')) surfacedCustom++;
-      }
-    }
-
-    // 3. Numeric IQR spikes
-    if (maxSpikes > 0 && usedChars < maxSurfaceChars - 80) {
-      const spikes = findNumericOutliers(midLines);
-      for (const idx of spikes) {
-        if (surfacedSpikes >= maxSpikes || usedChars >= maxSurfaceChars - 60) break;
-        if (pushLine(idx, '  ~ ')) surfacedSpikes++;
-      }
-    }
-
-    // 4. Rare rows
-    if (maxRare > 0 && usedChars < maxSurfaceChars - 80) {
-      const rare = findRareLines(midLines);
-      for (const idx of rare) {
-        if (surfacedRare >= maxRare || usedChars >= maxSurfaceChars - 60) break;
-        if (pushLine(idx, '  * ')) surfacedRare++;
-      }
+    for (const i of repeats) {
+      if (selected.length >= maxErrors) break;
+      choose(i);
     }
   }
 
+  let surfacedCustom = 0;
+  for (const [i, focus] of custom) {
+    if (surfacedCustom >= maxSurface || used >= maxSurfaceChars) break;
+    if (push(i, '>', focus, true)) surfacedCustom++;
+  }
   const parts = [];
-  if (errIdxs.length === 0) {
-    parts.push(
-      warnCount > 0
-        ? `0 error hits, ${warnCount} warn hit${warnCount === 1 ? '' : 's'}`
-        : '0 error/warn hits'
-    );
-  } else {
-    const errPart = `${errIdxs.length} error hit${errIdxs.length === 1 ? '' : 's'}`;
-    const surfPart = surfacedBlocks > 0 ? ` (surfaced ${surfacedBlocks})` : '';
-    parts.push(`${errPart}${surfPart}`);
-    if (warnCount > 0) parts.push(`${warnCount} warn hit${warnCount === 1 ? '' : 's'}`);
-  }
-  if (surfacedCustom > 0) parts.push(`${surfacedCustom} custom`);
-  if (surfacedSpikes > 0) parts.push(`${surfacedSpikes} spike`);
-  if (surfacedRare > 0) parts.push(`${surfacedRare} rare`);
+  if (errors.size) {
+    const visible = [...shown.keys()].filter(i => errors.has(i)).length;
+    const hidden = errors.size - visible;
+    parts.push(`${errors.size} error hit${errors.size === 1 ? '' : 's'} (${clusters} cluster${clusters === 1 ? '' : 's'}, surfaced ${visible}, ${hidden} not shown)`);
+  } else if (warnCount) parts.push('0 error hits');
+  else if (!isTable) parts.push('0 error/warn hits');
+  if (warnCount) parts.push(`${warnCount} warn hit${warnCount === 1 ? '' : 's'}`);
+  if (surfacedCustom) parts.push(`${surfacedCustom} custom`);
+  // Charge the summary before optional context, not after packing the edges.
+  if (parts.length) room.chars -= appendOmittedSummaryNote('', 'pattern scan: ' + parts.join(', ')).length;
 
-  return { note: `pattern scan: ${parts.join(', ')}`, surfaced };
+  const context = (i, symbol) => {
+    if (!mid[i] || errors.has(i) || custom.has(i) || tableRows.has(start + i) || OUTFOLD_SYNTHETIC_LINE_RE.test(mid[i])) return false;
+    return push(i, symbol);
+  };
+  for (const i of selected) {
+    if (tableRows.has(start + i)) continue;
+    for (let h = i - 1; h >= Math.max(0, i - 40); h--) {
+      if (ENCLOSING_HDR_RE.test(mid[h])) {
+        context(h, '┌');
+        break;
+      }
+    }
+    context(i - 1, '│');
+    if (mid[i + 1]?.length <= 180) context(i + 1, '│');
+  }
+  const secondary = (find, max, symbol, label) => {
+    if (isTable || !max || used >= Math.min(room.chars, maxSurfaceChars) || shown.size >= room.lines) return;
+    const reserve = `, ${max} ${label}`.length;
+    room.chars -= reserve;
+    let n = 0;
+    for (const idx of find(mid)) {
+      if (n >= max || shown.size >= room.lines) break;
+      if (context(idx, symbol)) n++;
+    }
+    if (n) parts.push(`${n} ${label}`);
+    else room.chars += reserve;
+  };
+  secondary(findNumericOutliers, maxSpikes, '~', 'spike');
+  secondary(findRareLines, maxRare, '*', 'rare');
+  const surfaced = [...shown.keys()].sort((a, b) => a - b).map(i => shown.get(i));
+  return { note: parts.length ? `pattern scan: ${parts.join(', ')}` : '', surfaced };
 }
 
-export function foldMiddleToBudget(effLines, rules, { maxLines = 220, maxChars = 9200, makeMarker, isTable = false, anomalies = {}, patterns = {} }) {
-  let totalChars = 0;
-  for (let i = 0; i < effLines.length; i++) totalChars += effLines[i].length + 1;
+// Reserve whole edge lines rather than slicing the result. The standard layout
+// keeps its previous proportions; minima never force 70 lines into a 20-line view.
+export function foldMiddleToBudget(lines, rules, {
+  maxLines = 220, maxChars = 9200, makeMarker, isTable = false, anomalies, patterns,
+  hadTrailingNewline = true, recallChars = 0
+}) {
+  const n = lines.length;
+  if (n < 3) return null;
+  const cost = list => list.reduce((sum, line) => sum + line.length + 1, 0);
+  // Account one separator per line, crediting the absent final newline exactly once.
+  const capacity = maxChars + (hadTrailingNewline ? 0 : 1);
+  const overLines = n + (recallChars ? 1 : 0) > maxLines;
+  if (!overLines && cost(lines) + recallChars <= capacity) return null;
+  const tableRows = tableErrorRows(lines);
+  const headCap = Number.isFinite(maxLines) ? Math.max(maxLines > 70 ? 40 : 1, Math.round(maxLines * 0.41)) : 90;
+  const tailCap = Number.isFinite(maxLines) ? Math.max(maxLines > 70 ? 30 : 1, Math.round(maxLines * 0.32)) : 70;
+  let head = headCap;
+  let tail = tailCap;
+  let adaptive = false;
 
-  const overLines = effLines.length > maxLines;
-  const overChars = totalChars > maxChars && effLines.length >= 6;
-  if (!overLines && !overChars) return null;
-
-  const stdHeadCount = Number.isFinite(maxLines) ? Math.max(40, Math.round(maxLines * 0.41)) : 90;
-  const stdTailCount = Number.isFinite(maxLines) ? Math.max(30, Math.round(maxLines * 0.32)) : 70;
-
-  // Fast path: standard head + tail fits comfortably inside character budget
-  if (overLines && effLines.length > stdHeadCount + stdTailCount) {
-    const stdHead = effLines.slice(0, stdHeadCount);
-    const stdTail = effLines.slice(-stdTailCount);
-    const stdMid = effLines.slice(stdHeadCount, effLines.length - stdTailCount);
-    const stdIdx = buildOmittedMiddleIndex(stdMid, effLines, stdHeadCount);
-    const sig = stdIdx.length === 0 ? summarizeAndSurfaceOmitted(stdMid, stdHeadCount, { isTable, anomalies, patterns }) : { note: '', surfaced: [] };
-    const stdMarker = appendOmittedSummaryNote(
-      appendRtkRecallNote(makeMarker(effLines.length - stdHeadCount - stdTailCount), stdMid),
-      sig.note
-    );
-    const extra = [...stdIdx, ...sig.surfaced];
-    let stdLen = stdMarker.length + 1;
-    for (const l of extra) stdLen += l.length + 1;
-    for (const l of stdHead) stdLen += l.length + 1;
-    for (const l of stdTail) stdLen += l.length + 1;
-    if (stdLen <= maxChars) {
-      rules.add('head-tail-fold');
-      return [...stdHead, stdMarker, ...extra, ...stdTail];
+  // The first and last complete records are soft minima, as is a TSV header.
+  const minHead = isTable ? Math.min(n - 2, lines.findIndex(l => TSV_HDR_MARKER_RE.test(l)) + 2) : 1;
+  const pack = (chars, slots) => {
+    head = minHead;
+    tail = 1;
+    let headChars = cost(lines.slice(0, head));
+    let tailChars = lines[n - 1].length + 1;
+    const canAdd = () => head + tail < Math.min(n - 1, slots);
+    const addTail = target => {
+      while (canAdd() && tail < tailCap) {
+        const next = lines[n - 1 - tail].length + 1;
+        if (tailChars + next > target || tailChars + headChars + next > chars) break;
+        tailChars += next;
+        tail++;
+      }
+    };
+    addTail(Math.floor(chars * 0.44));
+    while (canAdd() && head < Math.min(headCap, Math.ceil(n * 0.55))) {
+      const next = lines[head].length + 1;
+      if (headChars + tailChars + next > chars) break;
+      headChars += next;
+      head++;
     }
+    addTail(chars - headChars);
+  };
+
+  const edgeCost = () => cost(lines.slice(0, head)) + cost(lines.slice(n - tail));
+  if (!overLines || head + tail >= n || head + tail >= maxLines || edgeCost() + makeMarker(n - head - tail).length + 1 > capacity) {
+    adaptive = Number.isFinite(maxChars);
+    const surface = Math.max(0, Number(anomalies?.maxChars ?? 1600));
+    const reserve = n < 40 ? Math.min(320, surface) : Math.min(surface + 80, Math.floor(maxChars * 0.25));
+    pack(capacity - Math.max(220, makeMarker(n).length + 1) - (isTable || !surface ? 0 : reserve), maxLines - 1);
   }
 
-  // Adaptive character-budget fit: pack maximum complete head (~55%) + tail (~45%) lines within maxChars
-  // Reserve room for omitted-middle index / surfaced error windows
-  const surfaceCap = Math.max(0, Number(anomalies?.maxChars ?? 1600));
-  const approxIdxReserve =
-    isTable || surfaceCap === 0
-      ? 0
-      : effLines.length >= 40
-        ? Math.min(surfaceCap + 80, Math.floor(maxChars * 0.25))
-        : Math.min(320, surfaceCap);
-  const innerBudget = Math.max(1200, maxChars - 220 - approxIdxReserve);
-  const tailBudgetTarget = Math.floor(innerBudget * 0.44);
-  const maxHeadCap = Math.min(stdHeadCount, Math.ceil(effLines.length * 0.55));
-  const maxTailCap = Math.min(stdTailCount, effLines.length - 2);
-
-  let tailCount = 0;
-  let tailChars = 0;
-  for (let idx = effLines.length - 1; idx >= 0 && tailCount < maxTailCap; idx--) {
-    const cost = effLines[idx].length + 1;
-    if (tailCount >= 2 && tailChars + cost > tailBudgetTarget) break;
-    tailChars += cost;
-    tailCount++;
-  }
-
-  const headBudget = Math.max(600, innerBudget - tailChars);
-  const maxAllowedHead = Math.min(maxHeadCap, effLines.length - tailCount - 1);
-  let headCount = 0;
-  let headChars = 0;
-  for (let idx = 0; idx < maxAllowedHead; idx++) {
-    const cost = effLines[idx].length + 1;
-    if (headCount >= 2 && headChars + cost > headBudget) break;
-    headChars += cost;
-    headCount++;
-  }
-
-  // Top up tail if head left spare budget
-  const spareForTail = innerBudget - headChars - tailChars;
-  if (spareForTail > 80) {
-    while (tailCount < maxTailCap && headCount + tailCount < effLines.length - 1) {
-      const nextIdx = effLines.length - 1 - tailCount;
-      const cost = effLines[nextIdx].length + 1;
-      if (tailChars + cost > innerBudget - headChars) break;
-      tailChars += cost;
-      tailCount++;
+  // Re-scan the actual enlarged gap when metadata or causes displace context.
+  // Never run a scan per removed line or append the index at the expense of errors.
+  for (let pass = 0; ; pass++) {
+    const mid = lines.slice(head, n - tail);
+    const bare = appendRtkRecallNote(makeMarker(mid.length), mid);
+    const room = { chars: capacity - edgeCost() - bare.length - 1, lines: maxLines - head - tail - 1 };
+    const sig = summarizeAndSurfaceOmitted(mid, head, { isTable, tableRows, anomalies, patterns, room: { ...room } });
+    const marker = appendOmittedSummaryNote(bare, sig.note);
+    const extra = cost(sig.surfaced) + marker.length - bare.length;
+    const tooWide = extra > room.chars;
+    if ((tooWide || sig.surfaced.length > room.lines) && (head > minHead || tail > 1)) {
+      if (tooWide) adaptive = true;
+      if (pass === 0) pack(capacity - marker.length - 1 - cost(sig.surfaced), maxLines - 1 - sig.surfaced.length);
+      else { head = minHead; tail = 1; }
+      continue;
     }
+    const index = buildOmittedMiddleIndex(mid, lines, head);
+    if (cost(index) + extra > room.chars || index.length + sig.surfaced.length > room.lines) index.length = 0;
+    if (Number.isFinite(maxLines)) rules.add('head-tail-fold');
+    if (adaptive) rules.add('char-budget');
+    return [...lines.slice(0, head), marker, ...sig.surfaced, ...index, ...lines.slice(n - tail)];
   }
-
-  if (headCount + tailCount >= effLines.length) return null;
-
-  rules.add('head-tail-fold');
-  rules.add('char-budget');
-  const omitted = effLines.length - headCount - tailCount;
-  const midSlice = effLines.slice(headCount, effLines.length - tailCount);
-  const idxLines = buildOmittedMiddleIndex(midSlice, effLines, headCount);
-  const sig = idxLines.length === 0 ? summarizeAndSurfaceOmitted(midSlice, headCount, { isTable, anomalies, patterns }) : { note: '', surfaced: [] };
-  return [
-    ...effLines.slice(0, headCount),
-    appendOmittedSummaryNote(appendRtkRecallNote(makeMarker(omitted), midSlice), sig.note),
-    ...idxLines,
-    ...sig.surfaced,
-    ...effLines.slice(effLines.length - tailCount)
-  ];
 }
 
 /**
- * SMART: Compacts oversized unified diffs (`git log -p`, `git diff`) to `maxChars`
- * by emitting a per-file +/- stat summary, preamble, and sequential diff lines up to budget
- * (stopping on clean line boundaries), instead of letting the host blindly truncate mid-output.
+ * SMART: Compacts oversized unified diffs (`git log -p`, `git diff`) into a
+ * non-applicable preview. Only verified, whole hunks keep their @@ headers.
+ * Charge every line including its LF, just as the engine does for effLines.
  */
-export function foldDiffToBudget(lines, rules, { maxChars = 9200, recallNote = '' } = {}) {
-  if (!lines || lines.length < 10) return null;
-  if (lines[0]?.startsWith('[diff-budget:')) return null;
-  let rawChars = 0;
-  for (const l of lines) rawChars += l.length + 1;
-  if (rawChars <= maxChars) return null;
+export function foldDiffToBudget(lines, rules, { maxChars = 9200, maxLines = Infinity, recallNote = '', allow } = {}) {
+  if (!lines || lines.length < 10 || lines[0]?.startsWith('[diff-budget:')) return null;
+  const rawChars = lines.reduce((n, line) => n + line.length + 1, 0);
+  if (rawChars <= maxChars && lines.length <= maxLines) return null;
 
-  const sections = [];
-  let preamble = [];
-  let cur = null;
+  const files = parseDiffFiles(lines);
+  if (!files.length) return null;
+  const add = files.reduce((n, f) => n + f.add, 0);
+  const del = files.reduce((n, f) => n + f.del, 0);
+  const marker = omitted => `[diff-budget: ${files.length} file(s), +${add}/-${del}; non-applicable preview; ${omitted} lines omitted — ${recallNote || 'raw unavailable'}]`;
+  // Reserve the widest possible omission count and the single, intact recall label.
+  let chars = Math.min(maxChars, rawChars - 1) - marker(lines.length).length - 1;
+  let rows = maxLines - 1;
+  if (chars < 0 || rows < 0 || /[\r\n]/.test(recallNote)) return null;
+  // Derive the dictionary only from headers. Hunk offsets, counts and all
+  // emitted changes refer to the source, never to rewritten filenames.
+  const preamble = [];
+  let prefix;
+  if (allow?.('diff-hdr')) {
+    const headers = files.flatMap(f => lines.slice(f.start, f.headerEnd + 1));
+    const [first] = foldDiffHeaders(headers, rules, allow);
+    prefix = first.match(/^\[\$P = (?:[ab]\/)?(.+)\]$/)?.[1];
+    if (prefix) {
+      const legend = `[$P = ${prefix}]`;
+      if (chars < legend.length + 1 || rows < 1) return null;
+      preamble.push(legend);
+      chars -= legend.length + 1;
+      rows--;
+    }
+  }
+  for (const f of files) {
+    const path = prefix && f.name.startsWith(prefix + '/') ? '$P' + f.name.substring(prefix.length) : f.name;
+    f.title = `[file: ${path} (+${f.add}/-${f.del})]`;
+  }
 
-  for (let i = 0; i < lines.length; i++) {
-    const l = lines[i];
-    const isDiffGit = l.startsWith('diff --git ');
-    const isStandaloneMinus =
-      !isDiffGit &&
-      l.startsWith('--- ') &&
-      (i === 0 || !cur || cur.hasHunk);
-    if (isDiffGit || (isStandaloneMinus && (!cur || !cur.startedByDiffGit || cur.hasHunk))) {
-      let file = '';
-      if (isDiffGit) {
-        const m = l.match(/^diff --git a\/(.+?) b\/(.+)$/);
-        file = m ? m[2] : l.slice(11).trim();
-      } else {
-        file = l.slice(4).replace(/^[ab]\//, '').trim();
+  // First offer each file an equal share. Retry files with expensive minimum
+  // costs against the pooled remainder, alternating between both ends.
+  const shareChars = Math.floor(chars / files.length);
+  const shareRows = Math.floor(rows / files.length);
+  const rounds = [[]];
+  for (const fair of [true, false]) {
+    for (const file of diffEndsFirst(files)) {
+      if (file.shown) continue;
+      const room = (fair ? shareChars : chars) - file.title.length - 1;
+      const height = (fair ? shareRows : rows) - 1;
+      const first = reserveDiffHunk(lines, file.hunks, room, height);
+      if (!first) continue;
+      const reserved = first.fragment || first;
+      file.shown = true;
+      chars -= file.title.length + 1 + reserved.chars;
+      rows -= 1 + reserved.rows;
+      rounds[0].push(first);
+      let turn = 1;
+      for (const h of diffEndsFirst(file.hunks)) {
+        if (h !== first) (rounds[turn++] ??= []).push(h);
       }
-      cur = { file, startedByDiffGit: isDiffGit, hasHunk: false, add: 0, del: 0, lines: [l] };
-      sections.push(cur);
-      continue;
-    }
-    if (!cur) {
-      preamble.push(l);
-      continue;
-    }
-    if (l.startsWith('@@ ')) cur.hasHunk = true;
-    else if (cur.hasHunk && l.startsWith('+') && !l.startsWith('+++ ')) cur.add++;
-    else if (cur.hasHunk && l.startsWith('-') && !l.startsWith('--- ')) cur.del++;
-    if (l.startsWith('+++ ') && cur.file === '/dev/null') {
-      cur.file = l.slice(4).replace(/^[ab]\//, '').trim();
-    }
-    cur.lines.push(l);
-  }
-
-  if (!sections.length) return null;
-
-  const totalAdd = sections.reduce((s, x) => s + x.add, 0);
-  const totalDel = sections.reduce((s, x) => s + x.del, 0);
-  const recallSuffix = recallNote ? ` — ${recallNote}` : '';
-  const out = [`[diff-budget: ${sections.length} file(s), +${totalAdd}/-${totalDel}${recallSuffix}]`];
-
-  const maxStats = 16;
-  for (const sec of sections.slice(0, maxStats)) {
-    out.push(`  ${sec.file} (+${sec.add}/-${sec.del})`);
-  }
-  if (sections.length > maxStats) {
-    out.push(`  ... (+${sections.length - maxStats} more files)`);
-  }
-
-  const keptPreamble = preamble.slice(0, 18);
-  if (keptPreamble.length) {
-    out.push(...keptPreamble);
-    if (preamble.length > keptPreamble.length) {
-      out.push(`  ... (${preamble.length - keptPreamble.length} preamble lines omitted)`);
     }
   }
 
-  let curChars = out.reduce((s, l) => s + l.length + 1, 0);
-  const budget = Math.max(400, maxChars - 160);
-  let totalDiffLines = 0;
-  let keptDiffLines = 0;
-  let touchedFiles = 0;
-  let stopped = false;
+  // Upgrade reservations and pack further whole hunks round-robin from both
+  // ends. Selection order never changes the source order of the preview.
+  for (const round of rounds) {
+    for (const h of round) {
+      if (!h.complete || h.whole) continue;
+      const cost = h.chars - (h.fragment?.chars ?? 0);
+      const height = h.rows - (h.fragment?.rows ?? 0);
+      if (cost > chars || height > rows) continue;
+      chars -= cost;
+      rows -= height;
+      h.whole = true;
+      h.fragment = null;
+    }
+  }
 
-  for (const sec of sections) {
-    totalDiffLines += sec.lines.length;
-    if (stopped) continue;
-    let fileStarted = false;
-    for (const l of sec.lines) {
-      if (curChars + l.length + 1 > budget) {
-        stopped = true;
-        break;
+  // Share spare space between files, then between their unrepresented hunks.
+  // Carry unused space forward (e.g. past a single unprintably long line).
+  const pending = files.filter(f => f.shown).map(f => f.hunks.filter(h => !h.whole)).filter(group => group.length);
+  for (const [i, group] of pending.entries()) {
+    let freeChars = Math.floor(chars / (pending.length - i));
+    let freeRows = Math.floor(rows / (pending.length - i));
+    for (const [j, h] of group.entries()) {
+      const heldChars = h.fragment?.chars ?? 0;
+      const heldRows = h.fragment?.rows ?? 0;
+      const part = diffFragment(lines, h, heldChars + Math.floor(freeChars / (group.length - j)),
+        heldRows + Math.floor(freeRows / (group.length - j)));
+      if (!part) continue;
+      chars -= part.chars - heldChars;
+      rows -= part.rows - heldRows;
+      freeChars -= part.chars - heldChars;
+      freeRows -= part.rows - heldRows;
+      h.fragment = part;
+    }
+  }
+
+  for (const file of files) {
+    if (!file.shown && file.title.length + 1 <= chars && rows >= 1) {
+      file.shown = true;
+      chars -= file.title.length + 1;
+      rows--;
+    }
+  }
+  let omitted = lines.length;
+  for (let i = 0; i < files[0].start && rows >= 1; i++) {
+    if (lines[i].length + 1 > chars) break;
+    preamble.push(lines[i]);
+    omitted--;
+    chars -= lines[i].length + 1;
+    rows--;
+  }
+  const out = ['', ...preamble];
+  for (const file of files) {
+    if (!file.shown) continue;
+    out.push(file.title);
+    for (const h of file.hunks) {
+      if (h.whole) {
+        for (let i = h.start; i < h.end; i++) out.push(lines[i]);
+        omitted -= h.rows;
+      } else if (h.fragment) {
+        for (const line of h.fragment.lines) out.push(line);
+        omitted -= h.fragment.kept;
       }
-      if (!fileStarted) {
-        fileStarted = true;
-        touchedFiles++;
-      }
-      out.push(l);
-      curChars += l.length + 1;
-      keptDiffLines++;
     }
   }
-
-  const omittedLines = totalDiffLines - keptDiffLines;
-  const remainingFiles = Math.max(0, sections.length - touchedFiles);
-  if (omittedLines > 0) {
-    out.push(`  ... (${omittedLines} diff lines across ${remainingFiles} remaining file(s) omitted${recallSuffix})`);
-  }
-
-  const finalChars = out.reduce((s, l) => s + l.length + 1, 0);
-  if (finalChars >= rawChars) return null;
+  out[0] = marker(omitted);
   rules.add('diff-budget');
   return out;
+}
+
+// Reserve the smallest useful change, measured against both limits. When
+// a complete hunk costs more than its last row and range, hold just the
+// latter until other files have received their share.
+function reserveDiffHunk(lines, hunks, chars, rows) {
+  if (chars <= 0 || rows < 2) return null;
+  const weight = block => Math.max(block.chars / chars, block.rows / rows);
+  let first, reserved;
+  for (const h of hunks) {
+    if (first && (!h.complete || (first.complete && weight(first) <= weight(h)))) continue;
+    const tail = diffFragment(lines, h, chars, 2);
+    const fits = h.complete && h.rows <= rows && h.chars <= chars;
+    const unit = fits && (!tail || weight(h) <= weight(tail)) ? h : tail;
+    if (unit) {
+      first = h;
+      reserved = unit;
+    }
+  }
+  if (!first) return null;
+  if (first === reserved) first.whole = true;
+  else first.fragment = reserved;
+  return first;
+}
+
+function* diffEndsFirst(items) {
+  let left = 0, right = items.length - 1;
+  while (left <= right) {
+    yield items[left++];
+    if (left <= right) yield items[right--];
+  }
+}
+
+function parseDiffFiles(lines) {
+  const files = [];
+  const headerPair = i => lines[i].startsWith('--- ') && lines[i + 1]?.startsWith('+++ ');
+  let file;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const git = line.startsWith('diff --git ');
+    if (git || headerPair(i)) {
+      if (git || !file || file.hunks.length || file.paired) {
+        file = { start: i, name: '', hunks: [], add: 0, del: 0 };
+        files.push(file);
+      }
+      if (git) {
+        file.name = line.match(/^diff --git a\/.+? b\/(.+)$/)?.[1] ?? line.substring(11);
+      } else {
+        const plus = lines[++i].substring(4).split('\t', 1)[0];
+        const path = plus === '/dev/null' ? line.substring(4).split('\t', 1)[0] : plus;
+        file.name = path.replace(/^[ab]\//, '');
+        file.paired = true;
+      }
+      file.headerEnd = i;
+      continue;
+    }
+    const match = file && line.match(/^@@ (-\d+(?:,(\d+))? \+\d+(?:,(\d+))?) @@/);
+    if (!match) continue;
+    let before = Number(match[2] ?? 1);
+    let after = Number(match[3] ?? 1);
+    let chars = line.length + 1;
+    const start = i;
+    while (i + 1 < lines.length) {
+      const body = lines[i + 1];
+      // A removed '-- ...' followed by an added '++ ...' is also a legal
+      // header-looking pair *inside* a hunk. Respect the declared counts.
+      if (headerPair(i + 1) && (before <= 0 || after <= 0 ||
+          (lines[i + 3]?.startsWith('@@ ') && (before !== 1 || after !== 1)))) break;
+      if (body.startsWith('+')) { file.add++; after--; }
+      else if (body.startsWith('-')) { file.del++; before--; }
+      else if (body.startsWith(' ')) { before--; after--; }
+      else if (!body.startsWith('\\ ')) break;
+      chars += body.length + 1;
+      i++;
+    }
+    if (i > start) file.hunks.push({
+      start, end: i + 1, range: match[1], chars, rows: i - start + 1, complete: before === 0 && after === 0
+    });
+  }
+
+  return files;
+}
+
+// Body-relative, 1-based ranges remain meaningful even after diff-hdr hoists
+// paths or removes a duplicate file header. Never emit a partial @@ block.
+function diffFragment(lines, h, chars, rows) {
+  const label = (a, b) => `[non-applicable fragment: ${h.range}; body lines ${a - h.start}-${b - h.start}/${h.rows - 1}]`;
+  const labelCost = label(h.end - 1, h.end - 1).length + 1;
+  if (rows < 2 || chars < labelCost) return null;
+  const head = [], tail = [];
+  const append = (part, index) => {
+    const cost = lines[index].length + 3 + (part.length ? 0 : labelCost);
+    const height = part.length ? 1 : 2;
+    if (cost > chars || height > rows) return false;
+    chars -= cost;
+    rows -= height;
+    part.push(`| ${lines[index]}`);
+    return true;
+  };
+  let left = h.start + 1, right = h.end - 1;
+  while (right >= left && !append(tail, right)) right--;
+  if (!tail.length) return null;
+  const end = right--;
+  while (left <= right) {
+    const fromHead = left < right && append(head, left);
+    if (fromHead) left++;
+    const fromTail = left <= right && append(tail, right);
+    if (fromTail) right--;
+    if (!fromHead && !fromTail) break;
+  }
+  // Adjacent ranges (e.g. a short hunk with incorrect declared counts)
+  // need a single fragment label, still never an applicable @@ header.
+  const joined = head.length && left > right;
+  const out = head.length ? [label(h.start + 1, joined ? end : left - 1), ...head] : [];
+  if (!joined) out.push(label(right + 1, end));
+  const quoted = out.concat(tail.reverse());
+  return { lines: quoted, kept: head.length + tail.length, rows: quoted.length, chars: quoted.reduce((n, s) => n + s.length + 1, 0) };
 }

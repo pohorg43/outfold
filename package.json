@@ -1,6 +1,6 @@
 {
   "name": "outfold",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Deterministic, zero-build tool-output compressor for AI coding agents (Antigravity, OpenCode, Pi, Claude Code, DeepSeek Harness, Codex, and universal CLI).",
   "type": "module",
   "main": "./src/core/engine.mjs",
@@ -21,7 +21,7 @@
     "docs:sync": "node ./scripts/sync-readme.mjs",
     "docs:check": "node ./scripts/sync-readme.mjs --check",
     "pack": "node ./scripts/pack.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test"
   },
   "author": "pohorg43",
   "homepage": "https://github.com/pohorg43/outfold#readme",

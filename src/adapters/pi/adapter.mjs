@@ -1,5 +1,5 @@
 /**
- * Thin Pi coding agent adapter (`@mariozechner/pi-coding-agent`) — deploys a ~45-line
+ * Thin Pi coding agent adapter (`@mariozechner/pi-coding-agent`) — deploys a thin
  * `tool_result` extension delegate importing from shared `~/.outfold/runtime`.
  */
 
@@ -7,54 +7,28 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolveHome } from '../../config/paths.mjs';
-import { findExecutable } from '../runtime.mjs';
+import { delegateMatchesRuntime, findExecutable } from '../runtime.mjs';
 
 function buildPiDelegate(runtimeDir, version) {
-  const engineUrl = pathToFileURL(path.join(runtimeDir, 'src', 'core', 'engine.mjs')).href;
-  const cfgUrl = pathToFileURL(path.join(runtimeDir, 'src', 'config', 'loader.mjs')).href;
-  const pathsUrl = pathToFileURL(path.join(runtimeDir, 'src', 'config', 'paths.mjs')).href;
-  const policyUrl = pathToFileURL(path.join(runtimeDir, 'src', 'policy', 'tool-policy.mjs')).href;
-  const storageUrl = pathToFileURL(path.join(runtimeDir, 'src', 'storage', 'index.mjs')).href;
+  const postUrl = pathToFileURL(path.join(runtimeDir, 'src', 'adapters', 'post-filter.mjs')).href;
 
   return `// Thin outfold v${version} extension delegate for Pi coding agent.
-import { loadConfig } from ${JSON.stringify(cfgUrl)}
-import { HOME } from ${JSON.stringify(pathsUrl)}
-import { createEngine } from ${JSON.stringify(engineUrl)}
-import { evaluateToolPolicy } from ${JSON.stringify(policyUrl)}
-import { formatRecallLabel, recordStat, saveRawOutput } from ${JSON.stringify(storageUrl)}
 
 export default function (pi: any) {
   if (!pi || typeof pi.on !== "function") return
   pi.on("tool_result", async (event: any) => {
     try {
       if (!event || event.isError) return undefined
-      const cfg = loadConfig({ host: "pi" })
-      if (cfg.mode === "off") return undefined
-      if (!evaluateToolPolicy({ toolName: String(event.toolName || ""), config: cfg }).allow) return undefined
       const content = event.content
-      if (!Array.isArray(content) || !content.length) return undefined
-
-      let idx = -1, raw = ""
-      for (let i = 0; i < content.length; i++) {
-        const b = content[i]
-        if (b?.type === "text" && typeof b.text === "string" && b.text.length > raw.length) {
-          idx = i; raw = b.text
-        }
-      }
-      if (idx === -1 || raw.length < 32) return undefined
-
+      if (!Array.isArray(content)) return
+      const { selectText, filterText } = await import(${JSON.stringify(postUrl)})
+      const primary = selectText(content)
+      if (!primary || primary.index === -1) return
       const cmd = String(event.input?.command ?? event.input?.pattern ?? event.input?.path ?? "").slice(0, 140)
-      const engine = createEngine(cfg, { homeDir: HOME, saveRaw: saveRawOutput, formatRecallLabel })
-      const res = engine.process(raw, { cmd })
-      recordStat({
-        host: "pi", mode: cfg.mode, tool: String(event.toolName || "unknown"),
-        rawChars: res.rawChars, outChars: res.outChars, savedChars: res.savedChars,
-        rules: res.rules, cmd, rawText: raw, cleanedText: res.text,
-      })
-      if (!res.changed) return undefined
-
+      const text = filterText("pi", event.toolName, event.input, primary.text, cmd)
+      if (!text) return
       const nextContent = [...content]
-      nextContent[idx] = { ...nextContent[idx], text: res.text }
+      nextContent[primary.index] = { ...nextContent[primary.index], text }
       const patch: Record<string, unknown> = { content: nextContent }
       if (event.structuredContent !== undefined) patch.structuredContent = event.structuredContent
       return patch
@@ -114,9 +88,13 @@ export const piAdapter = {
     return { actions };
   },
 
-  doctor({ state }) {
+  doctor({ state, runtimeDir }) {
     const issues = [];
     if (!state.installed) return { ok: true, issues };
+    const src = fs.existsSync(state.entryFile) ? fs.readFileSync(state.entryFile, 'utf8') : '';
+    if (!delegateMatchesRuntime(src, runtimeDir, 'src', 'adapters', 'post-filter.mjs')) {
+      issues.push('delegate points to stale runtime path (run `outfold init`)');
+    }
     const legacy = path.join(path.dirname(state.installDir), 'agy-optimizer');
     if (fs.existsSync(legacy)) {
       issues.push('conflict: legacy `agy-optimizer` extension is also present in Pi extensions dir');

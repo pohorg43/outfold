@@ -50,8 +50,13 @@ export const DEFAULT_CONFIG = Object.freeze({
   }
 });
 
+// JSON objects can shadow toString and make numeric conversion throw.
+export function numericSetting(value) {
+  try { return Number(value); } catch { return NaN; }
+}
+
 const clampInt = (v, fallback, min, max) => {
-  const n = Number(v);
+  const n = numericSetting(v);
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, Math.trunc(n)));
 };
@@ -75,10 +80,17 @@ export function deepMerge(base, patch) {
   return out;
 }
 
+export function normalizeBudgets(budgets, hostBudgets) {
+  const effective = hostBudgets ? deepMerge(budgets, hostBudgets) : budgets;
+  return {
+    maxChars: clampInt(effective?.maxChars, DEFAULT_CONFIG.budgets.maxChars, 1000, 500000),
+    maxLines: clampInt(effective?.maxLines, DEFAULT_CONFIG.budgets.maxLines, 20, 20000)
+  };
+}
+
 export function normalizeConfig(raw = {}, hostId = '') {
   const merged = deepMerge(structuredClone(DEFAULT_CONFIG), isPlainObject(raw) ? raw : {});
   const hostOverride = hostId && isPlainObject(merged.hosts?.[hostId]) ? merged.hosts[hostId] : null;
-  const effBudgets = hostOverride?.budgets ? deepMerge(merged.budgets, hostOverride.budgets) : merged.budgets;
 
   const mode = MODES.includes(hostOverride?.mode)
     ? hostOverride.mode
@@ -103,10 +115,7 @@ export function normalizeConfig(raw = {}, hostId = '') {
       allow: uniqStrings(merged.tools?.allow),
       deny: uniqStrings(merged.tools?.deny)
     },
-    budgets: {
-      maxChars: clampInt(effBudgets?.maxChars, DEFAULT_CONFIG.budgets.maxChars, 1000, 500000),
-      maxLines: clampInt(effBudgets?.maxLines, DEFAULT_CONFIG.budgets.maxLines, 20, 20000)
-    },
+    budgets: normalizeBudgets(merged.budgets, hostOverride?.budgets),
     anomalies: {
       maxErrors: clampInt(merged.anomalies?.maxErrors, DEFAULT_CONFIG.anomalies.maxErrors, 0, 20),
       maxSpikes: clampInt(merged.anomalies?.maxSpikes, DEFAULT_CONFIG.anomalies.maxSpikes, 0, 20),

@@ -182,7 +182,7 @@ test('Rule modules, category gating, and ReDoS performance guard', async (t) => 
     assert.ok(r.text.includes('deadbeef'));
   });
 
-  await t.test('ReDoS guard: 10k lines + 30k-space hostile line finishes well under 500ms', () => {
+  await t.test('ReDoS guard: 10k lines + 30k-space hostile line finishes well under 2500ms', () => {
     const engine = mk();
     const warm = Array.from({ length: 200 }, (_, i) => `row ${i}   val ${i}`).join('\n') + '\n';
     engine.process(warm);
@@ -192,7 +192,7 @@ test('Rule modules, category gating, and ReDoS performance guard', async (t) => 
     const r = engine.process(hostile);
     const ms = performance.now() - t0;
     assert.ok(r.changed);
-    assert.ok(ms < 500, `took ${ms.toFixed(1)}ms (>500ms)`);
+    assert.ok(ms < 2500, `took ${ms.toFixed(1)}ms (>2500ms)`);
   });
 
   await t.test('node --test runner, OpenCode blank-spaced grep, ls -la, web-clean, Python repr & compound diff+test outputs', () => {

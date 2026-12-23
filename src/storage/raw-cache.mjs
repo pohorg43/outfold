@@ -1,88 +1,201 @@
 /**
- * Bounded, self-cleaning raw recall cache for `outfold`.
- * Stores exact original text only when a lossy rule trims output and caching is enabled.
+ * Raw recall is an exact snapshot or a bounded UTF-8 prefix. A returned path is
+ * checked at publication time; later cache writes or a clear can evict it.
  */
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveCustomPath, resolveRuntimePaths } from '../config/paths.mjs';
+import { cleanAbandoned, tryLock } from './dir-lock.mjs';
+import { DEFAULT_CONFIG } from '../config/schema.mjs';
+
+const CACHE_NAME = /^r[0-9a-f]{12}\.txt$/;
+const MiB = 1024 * 1024;
+const LOCK_NAME = '.outfold-raw.lock';
+const STAGING_NAME = /^r[0-9a-f]{12}\.txt\.([1-9]\d{0,9})-[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}\.tmp$/;
+
+function stagingOwner(name) {
+  const match = STAGING_NAME.exec(name);
+  if (match) return Number(match[1]);
+}
+
+const owned = st => !process.getuid || st.uid === process.getuid();
 
 export function resolveRawCacheDir(rawCacheCfg = {}, env = process.env) {
   const { defaultRawCacheDir } = resolveRuntimePaths(env);
-  return resolveCustomPath(rawCacheCfg?.dir, defaultRawCacheDir);
+  const dir = resolveCustomPath(rawCacheCfg?.dir, defaultRawCacheDir, env);
+  // Pin a user-configured root link to its actual directory. Never follow an
+  // implicit cache link or links inside the cache when scanning or deleting.
+  if (typeof rawCacheCfg?.dir === 'string' && rawCacheCfg.dir.trim()) {
+    try {
+      const link = fs.lstatSync(dir);
+      if (link.isSymbolicLink() && owned(link)) {
+        const target = fs.realpathSync(dir);
+        const st = fs.lstatSync(target);
+        if (st.isDirectory() && owned(st)) return target;
+      }
+    } catch {}
+  }
+  return dir;
+}
+
+function isCacheFile(st) {
+  return st.isFile() && st.nlink === 1 && owned(st);
+}
+
+function available(file, bytes, identity) {
+  try {
+    const st = fs.lstatSync(file);
+    if (!isCacheFile(st) || st.size !== bytes) return false;
+    if (!identity || (sameInode(st, identity) && st.mtimeMs === identity.mtimeMs)) return true;
+    // Republishing identical bytes changes the inode. Rehash only when the
+    // identity changed, and require the entire digest, not the short cache ID.
+    return !!identity.digest && matchesContent(file, st, identity.digest);
+  } catch { return false; }
+}
+
+// Only published entries participate in accounting or eviction. A configured
+// directory may also contain unrelated text files and other writers' staging files.
+function cacheEntries(dir, { locked = false, strict = false } = {}) {
+  let names;
+  try {
+    if (!fs.lstatSync(dir).isDirectory()) throw new Error('Invalid raw cache directory');
+    names = fs.readdirSync(dir);
+  } catch (err) {
+    if (strict) throw err;
+    return [];
+  }
+  if (locked) {
+    try { cleanAbandoned(dir, names, LOCK_NAME, stagingOwner); } catch {}
+  }
+  const entries = [];
+  for (const name of names) {
+    if (!CACHE_NAME.test(name)) continue;
+    const file = path.join(dir, name);
+    try {
+      const st = fs.lstatSync(file);
+      if (isCacheFile(st)) entries.push({ id: name.slice(0, -4), path: file, st });
+    } catch (err) {
+      // Only ENOENT proves that the entry no longer occupies cache space.
+      if (strict && err.code !== 'ENOENT') throw err;
+    }
+  }
+  return entries.sort((a, b) => b.st.mtimeMs - a.st.mtimeMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+function sameInode(a, b) {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+function sameFile(st, current) {
+  return isCacheFile(current) && sameInode(st, current) && st.size === current.size;
+}
+
+function checkSnapshot(st, current) {
+  if (!sameFile(st, current) || st.ctimeMs !== current.ctimeMs || st.mtimeMs !== current.mtimeMs) {
+    throw new Error('Raw cache entry changed');
+  }
+}
+
+// Only read potential victims, not the whole cache on every save. Name and UID
+// alone cannot prove that a text file in a user-selected directory belongs to us.
+function matchesContent(file, st, expected) {
+  const dir = path.dirname(file);
+  if (!isCacheFile(st) || !fs.lstatSync(dir).isDirectory()) return false;
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  checkSnapshot(st, fs.lstatSync(file));
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(file, flags);
+  try {
+    checkSnapshot(st, fs.fstatSync(fd));
+    const chunk = Buffer.alloc(Math.min(st.size, MiB));
+    for (let left = st.size; left > 0;) {
+      const n = fs.readSync(fd, chunk, 0, Math.min(left, chunk.length), null);
+      if (!n) throw new Error('Short raw cache read');
+      hash.update(chunk.subarray(0, n));
+      left -= n;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (!hash.digest('hex').startsWith(expected)) return false;
+  if (!fs.lstatSync(dir).isDirectory()) throw new Error('Raw cache directory changed');
+  checkSnapshot(st, fs.lstatSync(file));
+  return true;
+}
+
+function removeEntry({ id, path: file, st }) {
+  try {
+    if (!matchesContent(file, st, id.slice(1))) return 'foreign';
+    fs.unlinkSync(file);
+    return 'removed';
+  } catch (err) {
+    return err.code === 'ENOENT' ? 'gone' : 'retained';
+  }
 }
 
 export function getRawCacheStats(rawCacheCfg = {}, env = process.env) {
   const dir = resolveRawCacheDir(rawCacheCfg, env);
-  if (!fs.existsSync(dir)) return { dir, files: 0, bytes: 0 };
-  let files = 0;
-  let bytes = 0;
-  try {
-    for (const name of fs.readdirSync(dir)) {
-      if (!name.endsWith('.txt')) continue;
-      try {
-        const st = fs.statSync(path.join(dir, name));
-        if (st.isFile()) {
-          files++;
-          bytes += st.size;
-        }
-      } catch {}
+  const entries = cacheEntries(dir);
+  return { dir, files: entries.length, bytes: entries.reduce((sum, e) => sum + e.st.size, 0) };
+}
+
+// Serialize only the final publication, eviction and explicit clear. Preparing
+// the potentially large snapshot stays outside the critical section.
+function lockCache(dir) {
+  let unlock = tryLock(dir, LOCK_NAME);
+  if (!unlock) {
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    for (const ms of [1, 2, 4, 8]) {
+      Atomics.wait(wait, 0, 0, ms);
+      unlock = tryLock(dir, LOCK_NAME);
+      if (unlock) break;
     }
-  } catch {}
-  return { dir, files, bytes };
+  }
+  if (!unlock) throw new Error('Raw cache busy');
+  return unlock;
 }
 
 export function clearRawCache(rawCacheCfg = {}, env = process.env) {
   const dir = resolveRawCacheDir(rawCacheCfg, env);
-  if (!fs.existsSync(dir)) return { dir, removed: 0, freedBytes: 0 };
   let removed = 0;
   let freedBytes = 0;
+  let unlock;
   try {
-    for (const name of fs.readdirSync(dir)) {
-      if (!name.endsWith('.txt')) continue;
-      const fp = path.join(dir, name);
-      try {
-        const st = fs.statSync(fp);
-        if (st.isFile()) {
-          fs.unlinkSync(fp);
+    if (fs.lstatSync(dir).isDirectory()) {
+      unlock = lockCache(dir);
+      for (const entry of cacheEntries(dir, { locked: true })) {
+        if (removeEntry(entry) === 'removed') {
           removed++;
-          freedBytes += st.size;
+          freedBytes += entry.st.size;
         }
-      } catch {}
+      }
     }
-  } catch {}
+  } catch {} finally { unlock?.(); }
   return { dir, removed, freedBytes };
 }
 
-function pruneCacheDir(dir, { maxFiles = 30, maxMb = 50, ttlHours = 24 }) {
-  const maxBytes = maxMb * 1024 * 1024;
-  const ttlMs = ttlHours > 0 ? ttlHours * 3600 * 1000 : 0;
-  const now = Date.now();
-  const entries = [];
-  for (const name of fs.readdirSync(dir)) {
-    if (!name.endsWith('.txt')) continue;
-    const fp = path.join(dir, name);
-    try {
-      const st = fs.statSync(fp);
-      if (!st.isFile()) continue;
-      if (ttlMs > 0 && now - st.mtimeMs > ttlMs) {
-        fs.unlinkSync(fp);
-        continue;
-      }
-      entries.push({ fp, mtime: st.mtimeMs, size: st.size });
-    } catch {}
-  }
-  entries.sort((a, b) => b.mtime - a.mtime);
-  let totalBytes = 0;
-  for (let i = 0; i < entries.length; i++) {
-    const e = entries[i];
-    if (i >= maxFiles || (totalBytes + e.size > maxBytes && i > 0)) {
-      try { fs.unlinkSync(e.fp); } catch {}
-    } else {
-      totalBytes += e.size;
+function pruneCacheDir(entries, current, staged, { maxFiles, maxBytes, ttlHours }) {
+  // Reserve this write first, even on coarse filesystems or after clock skew.
+  let files = 1;
+  let bytes = staged.size;
+  const cutoff = Date.now() - ttlHours * 3600 * 1000;
+  for (const entry of entries) {
+    if (entry.path === current) continue;
+    const expired = ttlHours > 0 && entry.st.mtimeMs < cutoff;
+    const over = files >= maxFiles || bytes + entry.st.size > maxBytes;
+    if (expired || over) {
+      if (!available(current, staged.size, staged)) return false;
+      if (removeEntry(entry) !== 'retained') continue;
+      // A busy or refreshed file still consumes quota. Don't issue a link
+      // to a new snapshot that we couldn't make room for.
+      if (over) return false;
     }
+    files++;
+    bytes += entry.st.size;
   }
+  return true;
 }
 
 const SECRET_PATTERNS = [
@@ -116,45 +229,28 @@ export function containsSensitiveSecrets(text) {
 }
 
 export function listRawCacheEntries(rawCacheCfg = {}, env = process.env) {
-  const dir = resolveRawCacheDir(rawCacheCfg, env);
-  if (!fs.existsSync(dir)) return [];
-  const entries = [];
-  try {
-    for (const name of fs.readdirSync(dir)) {
-      if (!name.endsWith('.txt') || !/^r[0-9a-f]{12}\.txt$/i.test(name)) continue;
-      const fp = path.join(dir, name);
-      try {
-        const st = fs.statSync(fp);
-        if (st.isFile()) {
-          entries.push({ id: name.slice(0, -4), path: fp, bytes: st.size, mtimeMs: st.mtimeMs });
-        }
-      } catch {}
-    }
-  } catch {}
-  entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return entries;
+  return cacheEntries(resolveRawCacheDir(rawCacheCfg, env)).map(({ id, path, st }) => ({
+    id, path, bytes: st.size, mtimeMs: st.mtimeMs
+  }));
 }
 
 export function resolveRawCacheEntry(idOrPath, rawCacheCfg = {}, env = process.env) {
   const raw = String(idOrPath || '').trim();
   if (!raw) return null;
+  // Explicit paths still work after switching cache directories.
   if (raw.endsWith('.txt') && (raw.includes('/') || raw.includes('\\'))) {
     const abs = path.resolve(raw);
     try {
-      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-        return { id: path.basename(abs, '.txt'), path: abs };
-      }
+      if (fs.lstatSync(abs).isFile()) return { id: path.basename(abs, '.txt'), path: abs };
     } catch {}
     return null;
   }
-  const normalized = raw.replace(/^r/i, '').replace(/\.txt$/i, '');
-  if (!/^[0-9a-f]{6,12}$/i.test(normalized)) return null;
-  const entries = listRawCacheEntries(rawCacheCfg, env);
-  const exact = entries.find((e) => e.id.toLowerCase() === `r${normalized.toLowerCase()}`);
-  if (exact) return { id: exact.id, path: exact.path };
-  const matches = entries.filter((e) => e.id.slice(1).toLowerCase().startsWith(normalized.toLowerCase()));
-  if (matches.length === 1) return { id: matches[0].id, path: matches[0].path };
-  return null;
+  const prefix = raw.toLowerCase().replace(/^r/, '').replace(/\.txt$/, '');
+  if (!/^[0-9a-f]{6,12}$/.test(prefix)) return null;
+  const matches = listRawCacheEntries(rawCacheCfg, env).filter(e => e.id.slice(1).startsWith(prefix));
+  if (matches.length !== 1) return null;
+  const { id, path: file, bytes } = matches[0];
+  return available(file, bytes) ? { id, path: file } : null;
 }
 
 export function queryRawOutput(rawText, { range = '', queries = [], context = 2 } = {}) {
@@ -225,36 +321,110 @@ export function queryRawOutput(rawText, { range = '', queries = [], context = 2 
   return { text: out.join('\n') + '\n', totalLines, shownLines, matches: hitIdxs.length };
 }
 
-export function saveRawOutput(rawText, rawCacheCfg = {}, env = process.env) {
-  if (rawCacheCfg?.enabled === false) {
-    return { path: '', id: '', truncated: false, savedBytes: 0, totalBytes: 0 };
+function renameWithRetry(from, to) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (err) {
+      if (attempt >= 2 || !['EBUSY', 'EPERM', 'EACCES'].includes(err.code)) throw err;
+    }
   }
+}
+
+function publish(file, data, digest, limits) {
+  const dir = path.dirname(file);
+  const tmp = `${file}.${process.pid}-${crypto.randomUUID()}.tmp`;
+  // Failed exclusive open means the path is not ours to clean up.
+  const fd = fs.openSync(tmp, 'wx', 0o600);
+  let opened, staged, unlock;
+  try {
+    try {
+      // Identify the inode before the first write: even a partial write can fail.
+      opened = fs.fstatSync(fd);
+      if (!isCacheFile(opened)) throw new Error('Invalid raw cache staging file');
+      fs.writeFileSync(fd, data);
+      staged = fs.fstatSync(fd);
+      if (!isCacheFile(staged) || !sameInode(opened, staged) || staged.size !== data.length) {
+        throw new Error('Invalid raw cache write');
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    unlock = lockCache(dir);
+    // Scan once under the lock, before exposing a file we may not be able to account for.
+    const entries = cacheEntries(dir, { locked: true, strict: true });
+    const previous = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (previous) {
+      // A successful lstat can be an alias for a different spelling on Windows
+      // and case-insensitive macOS volumes. Only replace our exact name and data.
+      if (!entries.some(entry => entry.path === file) ||
+          previous.size !== data.length || !matchesContent(file, previous, digest)) {
+        throw new Error('Not the same raw cache entry');
+      }
+    }
+    if (!sameFile(staged, fs.lstatSync(tmp))) throw new Error('Raw cache staging file changed');
+    let activeStat = staged;
+    try {
+      renameWithRetry(tmp, file);
+    } catch (err) {
+      // On Windows, an antivirus or active reader can transiently lock an already-identical cache file.
+      if (previous && ['EBUSY', 'EPERM', 'EACCES'].includes(err.code)) {
+        try { fs.unlinkSync(tmp); } catch {}
+        activeStat = previous;
+      } else {
+        throw err;
+      }
+    }
+    if (!pruneCacheDir(entries, file, activeStat, limits)) {
+      // Roll back only our own new entry, never a pre-existing snapshot.
+      const st = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!previous && st && sameFile(staged, st)) removeEntry({ id: path.basename(file, '.txt'), path: file, st });
+      return false;
+    }
+    return { dev: activeStat.dev, ino: activeStat.ino, mtimeMs: activeStat.mtimeMs, digest };
+  } catch (err) {
+    try {
+      const now = fs.lstatSync(tmp);
+      if (opened && sameInode(opened, now) && isCacheFile(now) && fs.lstatSync(dir).isDirectory()) {
+        fs.unlinkSync(tmp);
+      }
+    } catch {}
+    throw err;
+  } finally { unlock?.(); }
+}
+
+export function saveRawOutput(rawText, rawCacheCfg = {}, env = process.env) {
+  const empty = { path: '', id: '', truncated: false, savedBytes: 0, totalBytes: 0 };
+  if (rawCacheCfg?.enabled === false) return empty;
   if (rawCacheCfg?.skipSecrets !== false && containsSensitiveSecrets(rawText)) {
-    return {
-      path: '',
-      id: '',
-      truncated: false,
-      savedBytes: 0,
-      totalBytes: Buffer.byteLength(rawText, 'utf8'),
-      skippedReason: 'secret'
-    };
+    return { ...empty, totalBytes: Buffer.byteLength(rawText, 'utf8'), skippedReason: 'secret' };
   }
   try {
-    const dir = resolveRawCacheDir(rawCacheCfg, env);
-    fs.mkdirSync(dir, { recursive: true });
-    const singleMaxBytes = Math.max(1, Number(rawCacheCfg?.singleMaxMb || 25)) * 1024 * 1024;
-    const rawBuf = Buffer.from(rawText, 'utf8');
-    const truncated = rawBuf.length > singleMaxBytes;
-    const toWrite = truncated ? rawBuf.subarray(0, singleMaxBytes) : rawBuf;
+    const defaults = DEFAULT_CONFIG.rawCache;
+    const maxFiles = Math.trunc(rawCacheCfg?.maxFiles ?? defaults.maxFiles);
+    const ttlHours = rawCacheCfg?.ttlHours ?? defaults.ttlHours;
+    const maxBytes = Math.floor((rawCacheCfg?.maxMb ?? defaults.maxMb) * MiB);
+    const cap = Math.min(maxBytes, Math.floor((rawCacheCfg?.singleMaxMb ?? defaults.singleMaxMb) * MiB));
+    if (!(maxFiles > 0 && cap > 0)) return empty;
 
-    const id = crypto.createHash('sha256').update(toWrite).digest('hex').slice(0, 12);
-    const cacheId = `r${id}`;
-    const fp = path.join(dir, `${cacheId}.txt`);
-    fs.writeFileSync(fp, toWrite, { mode: 0o600 });
-    pruneCacheDir(dir, rawCacheCfg || {});
-    return { path: fp, id: cacheId, truncated, savedBytes: toWrite.length, totalBytes: rawBuf.length };
+    // Buffer.write stops before a partial character and reports the actual byte count.
+    const totalBytes = Buffer.byteLength(rawText, 'utf8');
+    const buf = Buffer.alloc(Math.min(totalBytes, cap));
+    const savedBytes = buf.write(rawText, 'utf8');
+    const data = buf.subarray(0, savedBytes);
+    const digest = crypto.createHash('sha256').update(data).digest('hex');
+    const id = 'r' + digest.slice(0, 12);
+    const dir = resolveRawCacheDir(rawCacheCfg, env);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!fs.lstatSync(dir).isDirectory()) return empty;
+    const file = path.join(dir, `${id}.txt`);
+    const identity = publish(file, data, digest, { maxFiles, maxBytes, ttlHours });
+    if (!identity || !available(file, savedBytes, identity)) return empty;
+    const info = { path: file, id, truncated: savedBytes < totalBytes, savedBytes, totalBytes };
+    return Object.defineProperty(info, 'isAvailable', { value: available.bind(null, file, savedBytes, identity) });
   } catch {
-    return { path: '', id: '', truncated: false, savedBytes: 0, totalBytes: 0 };
+    return empty;
   }
 }
 
@@ -263,10 +433,6 @@ export function formatRecallLabel(info) {
     return 'raw cache skipped (sensitive pattern detected)';
   }
   if (!info?.path) return '';
-  if (info.truncated) {
-    const savedMb = (info.savedBytes / (1024 * 1024)).toFixed(1);
-    const totalMb = (info.totalBytes / (1024 * 1024)).toFixed(1);
-    return `partial raw (${savedMb}/${totalMb} MB): ${info.path}`;
-  }
+  if (info.truncated) return `partial raw (${info.savedBytes}/${info.totalBytes} bytes): ${info.path}`;
   return `full output: ${info.path}`;
 }

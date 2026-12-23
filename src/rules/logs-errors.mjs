@@ -740,22 +740,47 @@ function toShortIsoDate(dateStr) {
   return dateStr;
 }
 
+const COMMIT_RE = /^commit ([0-9a-f]{40})(?:\s+(\([^)]+\)))?$/;
+const ONELINE_RE = /^([0-9a-f]{7,40})\s+(\d{4}-\d{2}-\d{2})\s+(.+)$/;
+
+export function gitLogShortIds(lines) {
+  // Compare all visible headers, even those in a different section or left verbatim.
+  const ids = [];
+  for (const line of lines) {
+    const m = /^(?:commit )?([0-9a-f]{7,64})(?=\s|$)/.exec(line);
+    if (m) ids.push(m[1]);
+  }
+  // A longest shared prefix always occurs with a sorted neighbor.
+  ids.sort();
+  const shortIds = new Map();
+  let prevShared = 0;
+  for (let i = 0; i < ids.length; i++) {
+    const sha = ids[i];
+    const next = ids[i + 1];
+    let nextShared = 0;
+    while (nextShared < sha.length && sha[nextShared] === next?.[nextShared]) nextShared++;
+    // For identical IDs, slice keeps the entire string.
+    shortIds.set(sha, sha.slice(0, Math.max(8, prevShared + 1, nextShared + 1)));
+    prevShared = nextShared;
+  }
+  return shortIds;
+}
+
 /**
  * MIXED (`lossless` + `smart`):
  *  - Sub-format A: Standard multi-line `git log` (`commit <40-hex>` blocks).
  *    In `lossless`, hoists uniform tz and builds `@1..@24` author aliases while keeping full SHA/body/stat.
- *    In `smart`, compacts commits to `<sha8> <YYYY-MM-DD> <authorOrAlias> <subject>`, folds extra body lines,
- *    and preserves summary stat lines.
+ *    In `smart`, uses the shortest unique visible commit prefix (at least 8 hex digits, full if ambiguous),
+ *    followed by date, author/alias and subject. Folds extra body lines and preserves summary stat lines.
  *  - Sub-format B: Tabular/oneline `git log` (`<sha7-40> <YYYY-MM-DD> <rest>`).
  *    100% lossless in both modes: groups consecutive same-date commits under `[YYYY-MM-DD]` and aliases repeated authors.
  */
-export function foldGitLog(lines, rules, mode = 'smart') {
+export function foldGitLog(lines, rules, mode = 'smart', sharedIds) {
   if (lines.length < 6 || (lines[0] && lines[0].startsWith('[git-log'))) {
     return { lines, folded: false, usedSmart: false };
   }
 
   // --- Sub-format A: Multi-line `commit <40-hex>` ---
-  const COMMIT_RE = /^commit ([0-9a-f]{40})(?:\s+(\([^)]+\)))?$/;
   const AUTHOR_RE = /^Author:\s+(.+)$/;
   const DATE_RE = /^Date:\s+(.+)$/;
   const MERGE_RE = /^Merge:\s+(.+)$/;
@@ -785,7 +810,7 @@ export function foldGitLog(lines, rules, mode = 'smart') {
       const am = k < end ? lines[k].match(AUTHOR_RE) : null;
       const dm = am && k + 1 < end ? lines[k + 1].match(DATE_RE) : null;
       if (!am || !dm) {
-        blocks.push({ raw: lines.slice(start, end) });
+        blocks.push({ sha: cm[1], raw: lines.slice(start, end) });
         continue;
       }
       validBlocks++;
@@ -871,6 +896,7 @@ export function foldGitLog(lines, rules, mode = 'smart') {
       } else {
         bodyOut.push('[git-log compact]');
         if (aliasEntries.length) bodyOut.push(`[git-log @: ${aliasEntries.join(' ')}]`);
+        const shortIds = sharedIds ?? gitLogShortIds(lines);
         const keepBody = parsedBlocks.length < 6;
         const keepFiles = parsedBlocks.length < 15;
         for (const b of blocks) {
@@ -882,7 +908,7 @@ export function foldGitLog(lines, rules, mode = 'smart') {
           const a = authorAliases.get(na) || na;
           const d = toShortIsoDate(b.date);
           const subj = b.bodyLines[0] ? b.bodyLines[0].trim() : '';
-          bodyOut.push(`${b.sha.slice(0, 8)}${b.refs} ${d} ${a} ${subj}`.trimEnd());
+          bodyOut.push(`${shortIds.get(b.sha) ?? b.sha}${b.refs} ${d} ${a} ${subj}`.trimEnd());
           if (b.bodyLines.length > 1) {
             if (keepBody) {
               for (let i = 1; i < b.bodyLines.length; i++) bodyOut.push(b.bodyLines[i]);
@@ -906,7 +932,6 @@ export function foldGitLog(lines, rules, mode = 'smart') {
   }
 
   // --- Sub-format B: Tabular/oneline `git log` (`<sha7-40> <YYYY-MM-DD> <rest>`) ---
-  const ONELINE_RE = /^([0-9a-f]{7,40})\s+(\d{4}-\d{2}-\d{2})\s+(.+)$/;
   let nonEmpty = 0;
   let matched = 0;
   const parsedOne = new Array(lines.length);

@@ -7,8 +7,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detectAllHosts } from '../adapters/index.mjs';
-import { removeSharedRuntime, syncSharedRuntime } from '../adapters/runtime.mjs';
-import { loadConfig, saveGlobalConfig } from '../config/loader.mjs';
+import { readJsonSafe, removeSharedRuntime, syncSharedRuntime } from '../adapters/runtime.mjs';
+import { checkRuntimeDelivery } from '../adapters/runtime-manifest.mjs';
+import { loadConfig, loadConfigReport, saveGlobalConfig } from '../config/loader.mjs';
 import { resolveRuntimePaths } from '../config/paths.mjs';
 import { CATEGORIES, OPT_IN_RULES, countActiveRules } from '../core/registry.mjs';
 import { findRtkBin, getRtkVersion, readRtkSummary, tryRtkRewrite } from '../integrations/rtk.mjs';
@@ -17,8 +18,7 @@ import { clearRawCache, getRawCacheStats, readLowSavingsCandidates, readRecentRo
 import { renderPanel, renderTable, S, termWidth, TuiScreen } from './tui.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const PKG = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-export const VERSION = PKG.version;
+export const VERSION = readJsonSafe(path.join(REPO_ROOT, 'package.json'))?.version || 'unknown';
 
 const CHARS_PER_TOKEN_EST = 3.5;
 
@@ -142,17 +142,33 @@ export function formatStatsLines(report) {
   return lines;
 }
 
+export function cmdConfigLimits(options = {}) {
+  return loadConfigReport(options).effectiveLimits;
+}
+
+export function formatLimitsLines({ budgets, anomalies, rawCache, ignored }) {
+  const lines = ['Effective limits — budgets (soft targets) and shared settings [source]:'];
+  for (const [name, fields] of Object.entries({ ...budgets, anomalies, rawCache })) {
+    const cells = Object.entries(fields).map(([key, { value, source, limitedBy }]) =>
+      `${key}=${value} [${source}${limitedBy ? `: ${limitedBy}` : ''}]`);
+    for (let i = 0; i < cells.length; i += 2) {
+      lines.push(`  ${(i ? '' : name).padEnd(10)} ${cells[i].padEnd(33)} ${cells[i + 1] || ''}`.trimEnd());
+    }
+  }
+  for (const key of ignored) lines.push(`  Ignored invalid setting: ${key}`);
+  return lines;
+}
+
 export function cmdDoctor(env = process.env) {
   const paths = resolveRuntimePaths(env);
-  const cfg = loadConfig({ env });
+  const cfg = loadConfigReport({ env });
   const hosts = detectAllHosts(env);
   const rtkBin = findRtkBin(env);
   const rtkVer = getRtkVersion(rtkBin);
   const rtkRwOk = rtkBin ? Boolean(tryRtkRewrite('git status', rtkBin)) : true;
-  const runtimeOk = fs.existsSync(path.join(paths.runtimeDir, 'src', 'core', 'engine.mjs'));
   const checks = [
     { name: 'node', ok: Number.parseInt(process.versions.node, 10) >= 18, detail: `v${process.versions.node} (${process.platform}/${process.arch})` },
-    { name: 'runtime', ok: runtimeOk, detail: runtimeOk ? paths.runtimeDir : `not installed (${paths.runtimeDir})` },
+    checkRuntimeDelivery(REPO_ROOT, paths.runtimeDir),
     { name: 'config', ok: true, detail: `${paths.globalConfigFile} (mode=${cfg.mode}, mcp=${cfg.mcpPolicy})` },
     {
       name: 'rtk',
@@ -169,7 +185,7 @@ export function cmdDoctor(env = process.env) {
   });
 
   const ok = checks.every((c) => c.ok) && hostReports.every((h) => h.ok);
-  return { ok, version: VERSION, checks, hosts: hostReports };
+  return { ok, version: VERSION, checks, hosts: hostReports, effectiveLimits: cfg.effectiveLimits };
 }
 
 export function cmdConfigExport({ patternsOnly = false, outFile = '', env = process.env } = {}) {
@@ -446,7 +462,7 @@ export async function runInteractiveTui(env = process.env) {
           ...formatStatsLines(report),
           '',
           `${S.white}Doctor:${S.reset} ${doc.ok ? `${S.mintBold}✓ All checks passed${S.reset}` : `${S.yellow}! Issues detected${S.reset}`}`,
-          ...doc.checks.map((c) => `  ${c.ok ? `${S.mint}✓${S.reset}` : `${S.red}!${S.reset}`} ${c.name.padEnd(8)} ${S.dim}${c.detail}${S.reset}`),
+          ...doc.checks.flatMap((c) => `  ${c.ok ? `${S.mint}✓${S.reset}` : `${S.red}!${S.reset}`} ${c.name.padEnd(8)} ${S.dim}${c.detail}${S.reset}`.split('\n')),
           ...doc.hosts.filter((h) => h.issues.length).flatMap((h) => h.issues.map((i) => `  ${S.yellow}!${S.reset} ${h.id}: ${i}`))
         ];
         await tui.showOutput({ headerFn: renderDashboard, title: 'Stats & Doctor', bodyLines: body });

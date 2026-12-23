@@ -7,10 +7,12 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { IS_WIN, resolveHome, resolveRuntimePaths } from '../config/paths.mjs';
+import { pathToFileURL } from 'node:url';
+import { envValue, IS_WIN, resolveHome, resolveRuntimePaths } from '../config/paths.mjs';
+import { MANIFEST_FILE, RUNTIME_PARTS, runtimeManifest, sameRuntime } from './runtime-manifest.mjs';
 
 export function findExecutable(names, extraDirs = [], env = process.env) {
-  const dirs = [...(env.PATH || '').split(path.delimiter).filter(Boolean), ...extraDirs.filter(Boolean)];
+  const dirs = [...(envValue(env, 'PATH') || '').split(path.delimiter).filter(Boolean), ...extraDirs.filter(Boolean)];
   const exts = IS_WIN ? ['.exe', '.cmd', '.bat', ''] : [''];
   for (const dir of dirs) {
     for (const name of names) {
@@ -33,9 +35,33 @@ export function readJsonSafe(file) {
   }
 }
 
+export function readJsonStrict(file) {
+  if (!file || !fs.existsSync(file)) return { exists: false, data: null, error: null };
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { exists: true, data: null, error: new Error('Expected a JSON object') };
+    }
+    return { exists: true, data: parsed, error: null };
+  } catch (err) {
+    return { exists: true, data: null, error: err };
+  }
+}
+
+export function delegateMatchesRuntime(src, runtimeDir, ...segments) {
+  if (!src || !runtimeDir) return false;
+  const expectedUrl = pathToFileURL(path.join(runtimeDir, ...segments)).href;
+  return src.includes(JSON.stringify(expectedUrl));
+}
+
 export function writeJsonPretty(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(data, null, 2) + '\n', 'utf8');
+}
+
+// Paths written into shell scripts and hook commands are literals, not expansions.
+export function quotedPosixFile(file) {
+  return '"' + file.replace(/["$`\\]/g, '\\$&') + '"';
 }
 
 export function syncSharedRuntime(repoRoot, { dryRun = false, env = process.env } = {}) {
@@ -43,10 +69,11 @@ export function syncSharedRuntime(repoRoot, { dryRun = false, env = process.env 
   const actions = [{ op: 'sync', target: runtimeDir }];
   if (dryRun) return { runtimeDir, actions };
 
-  // Avoid self-copy if already running from inside runtimeDir
-  if (path.resolve(repoRoot) !== path.resolve(runtimeDir)) {
+  // Never bless a modified installation by rebuilding its reference from itself.
+  if (!sameRuntime(repoRoot, runtimeDir)) {
+    const baseline = runtimeManifest(repoRoot);
     fs.mkdirSync(runtimeDir, { recursive: true });
-    for (const rel of ['package.json', 'LICENSE', 'bin', 'src', 'assets']) {
+    for (const rel of RUNTIME_PARTS) {
       const src = path.join(repoRoot, rel);
       const dst = path.join(runtimeDir, rel);
       if (!fs.existsSync(src)) continue;
@@ -57,6 +84,7 @@ export function syncSharedRuntime(repoRoot, { dryRun = false, env = process.env 
         fs.copyFileSync(src, dst);
       }
     }
+    writeJsonPretty(path.join(runtimeDir, MANIFEST_FILE), baseline);
   }
 
   // Optional user-local CLI shim on POSIX (`~/.local/bin/outfold`)
@@ -66,7 +94,7 @@ export function syncSharedRuntime(repoRoot, { dryRun = false, env = process.env 
     try {
       fs.mkdirSync(localBin, { recursive: true });
       const binScript = path.join(runtimeDir, 'bin', 'outfold.mjs');
-      fs.writeFileSync(shim, `#!/usr/bin/env sh\nexec node "${binScript}" "$@"\n`, { mode: 0o755 });
+      fs.writeFileSync(shim, `#!/usr/bin/env sh\nexec node ${quotedPosixFile(binScript)} "$@"\n`, { mode: 0o755 });
       actions.push({ op: 'write', target: shim });
     } catch {}
   }

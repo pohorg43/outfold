@@ -11,8 +11,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { IS_WIN, resolveHome, resolveRuntimePaths } from '../../config/paths.mjs';
-import { findExecutable, readJsonSafe, writeJsonPretty } from '../runtime.mjs';
+import { resolveHome, resolveRuntimePaths } from '../../config/paths.mjs';
+import { delegateMatchesRuntime, findExecutable, readJsonSafe, readJsonStrict, writeJsonPretty } from '../runtime.mjs';
+import { planHookRegistration } from '../hook-registration.mjs';
 
 const HOOK_MARKER = 'outfold-codex-hook';
 
@@ -38,7 +39,8 @@ try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch {}
 
 try {
   const cmd = input?.tool_input?.command;
-  if (typeof cmd === 'string' && cmd.trim()) {
+  const tool = input?.tool_name;
+  if ((tool === undefined || tool === 'Bash') && typeof cmd === 'string' && cmd.trim()) {
     const [{ loadConfig }, { buildWrappedCommand }] = await Promise.all([
       import(${JSON.stringify(cfgUrl)}),
       import(${JSON.stringify(runnerUrl)})
@@ -54,16 +56,11 @@ try {
             updatedInput: { ...input.tool_input, command: wrapped.rewritten }
           }
         }) + '\\n');
-        process.exit(0);
       }
     }
   }
 } catch {}
 `;
-}
-
-function isOutfoldEntry(entry) {
-  return Array.isArray(entry?.hooks) && entry.hooks.some((h) => String(h?.command || '').includes(HOOK_MARKER));
 }
 
 export const codexAdapter = {
@@ -80,8 +77,7 @@ export const codexAdapter = {
     const bin = findExecutable(['codex'], [path.join(home, '.local', 'bin'), path.join(home, '.npm-global', 'bin')], env);
 
     const hooksJson = readJsonSafe(hooksFile);
-    const preList = Array.isArray(hooksJson?.hooks?.PreToolUse) ? hooksJson.hooks.PreToolUse : [];
-    const registered = preList.some(isOutfoldEntry);
+    const { registered } = planHookRegistration(hooksJson?.hooks?.PreToolUse, hookFile);
     let version = '';
     if (fs.existsSync(hookFile)) {
       const m = fs.readFileSync(hookFile, 'utf8').match(/outfold v([0-9.]+)/);
@@ -109,17 +105,17 @@ export const codexAdapter = {
     ];
     if (dryRun) return { actions };
 
+    const parsed = readJsonStrict(state.hooksFile);
+    if (parsed.exists && parsed.error) {
+      throw new Error(`Refusing to overwrite invalid JSON in ${state.hooksFile}: ${parsed.error.message}`);
+    }
+
     fs.mkdirSync(path.dirname(state.hookFile), { recursive: true });
     fs.writeFileSync(state.hookFile, buildCodexHookDelegate(runtimeDir, version), { mode: 0o755 });
 
-    const data = readJsonSafe(state.hooksFile) || {};
+    const data = parsed.data || {};
     data.hooks = data.hooks && typeof data.hooks === 'object' ? data.hooks : {};
-    const pre = Array.isArray(data.hooks.PreToolUse) ? data.hooks.PreToolUse.filter((e) => !isOutfoldEntry(e)) : [];
-    pre.push({
-      matcher: 'Bash',
-      hooks: [{ type: 'command', command: `node "${IS_WIN ? state.hookFile.replace(/\\/g, '/') : state.hookFile}"` }]
-    });
-    data.hooks.PreToolUse = pre;
+    data.hooks.PreToolUse = planHookRegistration(data.hooks.PreToolUse, state.hookFile, { install: true }).groups;
     writeJsonPretty(state.hooksFile, data);
     return { actions };
   },
@@ -131,23 +127,21 @@ export const codexAdapter = {
       if (!dryRun) fs.rmSync(state.hookFile, { force: true });
     }
     const data = readJsonSafe(state.hooksFile);
-    if (data?.hooks?.PreToolUse && Array.isArray(data.hooks.PreToolUse)) {
-      const filtered = data.hooks.PreToolUse.filter((e) => !isOutfoldEntry(e));
-      if (filtered.length !== data.hooks.PreToolUse.length) {
-        if (filtered.length === 0) {
-          delete data.hooks.PreToolUse;
-        } else {
-          data.hooks.PreToolUse = filtered;
-        }
-        const remainingEvents = Object.keys(data.hooks).length;
-        const remainingTop = Object.keys(data).filter((k) => k !== 'hooks').length;
-        if (remainingEvents === 0 && remainingTop === 0) {
-          actions.push({ op: 'remove', target: state.hooksFile });
-          if (!dryRun) fs.rmSync(state.hooksFile, { force: true });
-        } else {
-          actions.push({ op: 'patch', target: state.hooksFile });
-          if (!dryRun) writeJsonPretty(state.hooksFile, data);
-        }
+    const { registered, groups } = planHookRegistration(data?.hooks?.PreToolUse, state.hookFile);
+    if (registered) {
+      if (groups.length === 0) {
+        delete data.hooks.PreToolUse;
+      } else {
+        data.hooks.PreToolUse = groups;
+      }
+      const remainingEvents = Object.keys(data.hooks).length;
+      const remainingTop = Object.keys(data).filter((k) => k !== 'hooks').length;
+      if (remainingEvents === 0 && remainingTop === 0) {
+        actions.push({ op: 'remove', target: state.hooksFile });
+        if (!dryRun) fs.rmSync(state.hooksFile, { force: true });
+      } else {
+        actions.push({ op: 'patch', target: state.hooksFile });
+        if (!dryRun) writeJsonPretty(state.hooksFile, data);
       }
     }
     return { actions };
@@ -157,12 +151,21 @@ export const codexAdapter = {
     const issues = [];
     if (!state.installed) return { ok: true, issues };
     const src = fs.existsSync(state.hookFile) ? fs.readFileSync(state.hookFile, 'utf8') : '';
-    if (!src.includes(pathToFileURL(runtimeDir).href.slice(0, 24))) {
+    if (!delegateMatchesRuntime(src, runtimeDir, 'src', 'core', 'runner.mjs')) {
       issues.push('delegate points to stale runtime path (run `outfold init`)');
     }
-    const data = readJsonSafe(state.hooksFile);
-    const pre = Array.isArray(data?.hooks?.PreToolUse) ? data.hooks.PreToolUse : [];
-    const foreign = pre.filter((e) => !isOutfoldEntry(e) && /Bash/i.test(String(e?.matcher || '')));
+    const parsed = readJsonStrict(state.hooksFile);
+    if (parsed.exists && parsed.error) {
+      issues.push(`invalid JSON in ${state.hooksFile}: ${parsed.error.message}`);
+      return { ok: false, issues };
+    }
+    const data = parsed.data;
+    const { groups: pre } = planHookRegistration(data?.hooks?.PreToolUse, state.hookFile);
+    const foreign = pre.filter((e) => {
+      if (!Array.isArray(e?.hooks) || !e.hooks.length) return false;
+      const m = String(e?.matcher ?? '').trim();
+      return !m || m === '*' || /Bash/i.test(m);
+    });
     for (const entry of foreign) {
       const cmds = (entry.hooks || []).map((h) => String(h?.command || '')).join(' ');
       if (/\brtk\b/i.test(cmds)) {
