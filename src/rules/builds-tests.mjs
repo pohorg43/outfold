@@ -4,6 +4,18 @@
 
 export function foldPipSatisfied(lines, rules) {
   const PIP_RE = /^Requirement already satisfied:\s+([^\s]+)(?:\s+in\s+.*?\(([^)]+)\))?/;
+  const PIP_COLLECT_RE = /^Collecting\s+(\S+)(?:\s.*)?$/;
+  const PIP_CACHE_RE = /^\s+(?:Using cached|Downloading)\s+\S+.*$/;
+  const POETRY_INST_RE = /^\s+-\s+(?:Installing|Updating)\s+(\S+)\s+\(([^)]+)\)\s*$/;
+  const UV_BUN_ADD_RE = /^\s*\+\s+(\S+(?:==|@)\S+)\s*$/;
+  const NPM_WARN_DEP_RE = /^npm\s+(?:WARN|warn)\s+deprecated\s+(\S+):\s+(.+)$/;
+  const YARN_PEER_RE = /^warning\s+"([^"]+)"\s+has\s+(?:unmet|incorrect)\s+peer\s+dependency\s+"([^"]+)"\.?$/;
+  const peerVarMatch = lines[0]?.match(/\$V(\d+)\s*=\s*"\s+has\s+(?:unmet|incorrect)\s+peer\s+dependency\s+"/);
+  const YARN_PEER_VAR_RE = peerVarMatch
+    ? new RegExp(`^warning\\s+"[^"]+\\$\\{?V${peerVarMatch[1]}\\}?[^"]+"\\.?$`)
+    : null;
+  const isYarnPeer = (l) => YARN_PEER_RE.test(l) || Boolean(YARN_PEER_VAR_RE?.test(l));
+
   const out = [];
   for (let i = 0; i < lines.length; ) {
     if (PIP_RE.test(lines[i])) {
@@ -18,6 +30,63 @@ export function foldPipSatisfied(lines, rules) {
       if (pkgs.length >= 4) {
         rules.add('pip-satisfied');
         out.push(`Requirement already satisfied (${pkgs.length} packages): ${pkgs.join(', ')}`);
+      } else {
+        for (let k = i; k < j; k++) out.push(lines[k]);
+      }
+      i = j;
+    } else if (PIP_COLLECT_RE.test(lines[i])) {
+      let j = i;
+      const pkgs = [];
+      while (j < lines.length) {
+        const m = lines[j].match(PIP_COLLECT_RE);
+        if (!m) break;
+        pkgs.push(m[1]);
+        j++;
+        while (j < lines.length && PIP_CACHE_RE.test(lines[j])) j++;
+      }
+      if (pkgs.length >= 6) {
+        rules.add('pip-satisfied');
+        out.push(lines[i], `  ... (${pkgs.length - 2} more pip packages collected/cached)`, `Collecting ${pkgs[pkgs.length - 1]}`);
+      } else {
+        for (let k = i; k < j; k++) out.push(lines[k]);
+      }
+      i = j;
+    } else if (POETRY_INST_RE.test(lines[i])) {
+      let j = i;
+      while (j < lines.length && POETRY_INST_RE.test(lines[j])) j++;
+      if (j - i >= 6) {
+        rules.add('pip-satisfied');
+        out.push(lines[i], `  ... (${j - i - 2} more packages installed/updated)`, lines[j - 1]);
+      } else {
+        for (let k = i; k < j; k++) out.push(lines[k]);
+      }
+      i = j;
+    } else if (UV_BUN_ADD_RE.test(lines[i])) {
+      let j = i;
+      while (j < lines.length && UV_BUN_ADD_RE.test(lines[j])) j++;
+      if (j - i >= 8) {
+        rules.add('pip-satisfied');
+        out.push(lines[i], `  ... (${j - i - 2} more packages added)`, lines[j - 1]);
+      } else {
+        for (let k = i; k < j; k++) out.push(lines[k]);
+      }
+      i = j;
+    } else if (NPM_WARN_DEP_RE.test(lines[i])) {
+      let j = i;
+      while (j < lines.length && NPM_WARN_DEP_RE.test(lines[j])) j++;
+      if (j - i >= 5) {
+        rules.add('pip-satisfied');
+        out.push(lines[i], `  ... (${j - i - 2} more npm deprecation warnings collapsed)`, lines[j - 1]);
+      } else {
+        for (let k = i; k < j; k++) out.push(lines[k]);
+      }
+      i = j;
+    } else if (isYarnPeer(lines[i])) {
+      let j = i;
+      while (j < lines.length && isYarnPeer(lines[j])) j++;
+      if (j - i >= 5) {
+        rules.add('pip-satisfied');
+        out.push(lines[i], `  ... (${j - i - 2} more peer-dependency warnings collapsed)`, lines[j - 1]);
       } else {
         for (let k = i; k < j; k++) out.push(lines[k]);
       }
@@ -304,7 +373,8 @@ export function foldAptProgress(lines, rules) {
 export function foldBuildProgress(lines, rules) {
   // Matches ninja/cmake/meson `[12/150] Compiling ...`, cargo `   Compiling foo v1.0`, or `go: downloading mod v1.0`
   const BUILD_RE = /^(?:\[\d+\/\d+\]\s+(?:Compiling|Building|Linking|Generating|Copying|Scanning)\s+.+|\s{2,}(?:Compiling|Downloading|Downloaded|Fresh|Checking)\s+\S+\s+v[\d.]+.*|go:\s+downloading\s+\S+\s+v\S+)$/;
-  const ASSET_RE = /^\s*asset\s+\S+\s+[\d.]+\s*[KMG]?i?B\s+\[(?:emitted|cached|immutable)/;
+  const ASSET_RE =
+    /^(?:\s*asset\s+\S+\s+[\d.]+\s*[KMG]?i?B\s+\[(?:emitted|cached|immutable)|\S+\.[a-z0-9]{2,6}\s+[\d.]+\s*[kMG]?B\s*[│|]\s*gzip:\s*[\d.]+\s*[kMG]?B|[├└┌│]\s+[○●ƒλ]\s+\/\S+\s+[\d.]+\s*[kMG]?B(?:\s+[\d.]+\s*[kMG]?B)?\s*$)/;
   const out = [];
   for (let i = 0; i < lines.length; ) {
     if (BUILD_RE.test(lines[i])) {
@@ -477,6 +547,24 @@ export function foldDockerBuildkit(lines, rules) {
       }
     }
 
+    // 1b. Inside any BuildKit step (even one that later errors), fold pure apt/download chatter
+    if (pm && /^\d+(?:\.\d+)?\s+(?:Get:\d+|Hit:\d+|Ign:\d+|Fetched\s|Selecting previously unselected\s|Preparing to unpack\s|Unpacking\s)/.test(pm[2])) {
+      let j = i + 1;
+      while (j < lines.length) {
+        const mj = lines[j].match(PLAIN_BK_RE);
+        if (!mj || mj[1] !== pm[1]) break;
+        if (!/^\d+(?:\.\d+)?\s+(?:Get:\d+|Hit:\d+|Ign:\d+|Fetched\s|Selecting previously unselected\s|Preparing to unpack\s|Unpacking\s)/.test(mj[2])) break;
+        j++;
+      }
+      if (j - i >= 6) {
+        rules.add('docker-buildkit');
+        folded = true;
+        out.push(lines[i], `  ... (${j - i - 2} BuildKit #${pm[1]} package download/unpack lines collapsed)`, lines[j - 1]);
+        i = j;
+        continue;
+      }
+    }
+
     // 2. BuildKit TTY ` => ` internal/cached/transfer lines
     if (TTY_BK_NOISE_RE.test(lines[i])) {
       let j = i + 1;
@@ -549,6 +637,7 @@ export function foldTestRunners(lines, rules) {
   const NPM_NOTICE_RE = /^npm notice run \S+/;
   const NODE_TEST_INFO_RE = /^ℹ\s+(tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\s+([\d.]+)\s*$/;
   const MAVEN_DL_RE = /^\[INFO\]\s+Download(?:ing|ed)\s+from\s+\S+:\s+(?:https?:\/\/|\$U\d?\/)\S+/;
+  const MAVEN_PASS_RE = /^\[INFO\]\s+Tests run:\s+(\d+),\s+Failures:\s+0,\s+Errors:\s+0,\s+Skipped:\s+(\d+),\s+Time elapsed:.*-\s+in\s+(\S+)\s*$/;
 
   let folded = false;
   const out = [];
@@ -710,7 +799,7 @@ export function foldTestRunners(lines, rules) {
       }
     }
 
-    // 4. Maven `[INFO] Downloading / Downloaded from ...` artifact lines
+    // 4. Maven `[INFO] Downloading / Downloaded from ...` artifact lines & passing Surefire test classes
     if (MAVEN_DL_RE.test(lines[i])) {
       let j = i + 1;
       while (j < lines.length && MAVEN_DL_RE.test(lines[j])) j++;
@@ -718,6 +807,26 @@ export function foldTestRunners(lines, rules) {
         rules.add('test-runners');
         folded = true;
         out.push(`  ... (${j - i} Maven artifact download lines collapsed)`);
+        i = j;
+        continue;
+      }
+    }
+    if (MAVEN_PASS_RE.test(lines[i])) {
+      let j = i;
+      let totalTests = 0;
+      let totalSkipped = 0;
+      while (j < lines.length) {
+        const mm = lines[j].match(MAVEN_PASS_RE);
+        if (!mm) break;
+        totalTests += Number(mm[1]);
+        totalSkipped += Number(mm[2]);
+        j++;
+      }
+      if (j - i >= 4) {
+        rules.add('test-runners');
+        folded = true;
+        const skipNote = totalSkipped ? `, ${totalSkipped} skipped` : '';
+        out.push(`[maven: ${j - i} test classes passed (${totalTests} tests, 0 failures, 0 errors${skipNote})]`);
         i = j;
         continue;
       }
@@ -1000,57 +1109,147 @@ export function foldCompilerDiagnostics(lines, rules) {
   });
 
   const hasKwDup = [...kwGroups.values()].some((arr) => arr.length >= 3);
-  if (!hasKwDup) {
-    return { lines: folded ? afterGcc : lines, folded };
-  }
-
-  const foldedRefs = new Set();
-  for (const items of kwGroups.values()) {
-    if (items.length >= 3) {
-      for (const it of items) {
-        if (it.refTag) foldedRefs.add(it.refTag);
+  let afterKotlin = afterGcc;
+  if (hasKwDup) {
+    const foldedRefs = new Set();
+    for (const items of kwGroups.values()) {
+      if (items.length >= 3) {
+        for (const it of items) {
+          if (it.refTag) foldedRefs.add(it.refTag);
+        }
       }
     }
-  }
-
-  const emittedKw = new Set();
-  const finalOut = [];
-  for (let i = 0; i < afterGcc.length; i++) {
-    const meta = kwMeta[i];
-    if (!meta) {
-      const sm = afterGcc[i].match(SAME_AS_REF_RE);
-      if (sm && foldedRefs.has(sm[1])) {
-        rules.add('compiler-diag');
-        folded = true;
+    const emittedKw = new Set();
+    const ktOut = [];
+    for (let i = 0; i < afterGcc.length; i++) {
+      const meta = kwMeta[i];
+      if (!meta) {
+        const sm = afterGcc[i].match(SAME_AS_REF_RE);
+        if (sm && foldedRefs.has(sm[1])) {
+          rules.add('compiler-diag');
+          folded = true;
+          continue;
+        }
+        ktOut.push(afterGcc[i]);
         continue;
       }
-      finalOut.push(afterGcc[i]);
+      const items = kwGroups.get(meta.msg);
+      if (items.length < 3) {
+        ktOut.push(afterGcc[i]);
+        continue;
+      }
+      if (!emittedKw.has(meta.msg)) {
+        emittedKw.add(meta.msg);
+        rules.add('compiler-diag');
+        folded = true;
+        ktOut.push(afterGcc[i].replace(/^\[#R\d+\]\s+/, ''));
+        const rest = items.slice(1);
+        const byBase = new Map();
+        for (const r of rest) {
+          if (!byBase.has(r.base)) byBase.set(r.base, []);
+          byBase.get(r.base).push(r.lineCol);
+        }
+        const parts = [];
+        for (const [base, lcList] of byBase.entries()) {
+          const shown = lcList.slice(0, 8).join(',');
+          const extra = lcList.length > 8 ? ` (+${lcList.length - 8} more)` : '';
+          parts.push(`${base}:${shown}${extra}`);
+        }
+        ktOut.push(`  [+${rest.length} more identical warnings: ${parts.join('; ')}]`);
+      }
+    }
+    afterKotlin = ktOut;
+  }
+
+  // Pass 5: 100% lossless grouping of repeated diagnostics across ESLint, Ruff/Flake8, Go build & tsc
+  // Preserves EVERY file:line:col location while writing the repeated diagnostic message once.
+  const ESLINT_FILE_RE = /^(?!\s)(?:[A-Za-z]:\\|\/|\$P\d?[\\/]|[\w.@/-]+\/)[^\r\n]+\.[A-Za-z0-9]{1,8}$/;
+  const ESLINT_DIAG_RE = /^\s+(\d+:\d+)\s+(warning|error)\s+(.+?)(?:\s{2,}(\S+))?\s*$/;
+  const ONE_LINE_DIAG_RE =
+    /^((?:[A-Za-z]:\\)?[^\r\n:()]+?\.[A-Za-z0-9]{1,8})(?::(\d+:\d+):|\((\d+,\d+)\):)\s+((?:(?:error|warning)\s+[A-Z]+\d+:|[A-Z]{1,4}\d{2,4}\s+|undefined:\s+|cannot\s+|imported and not used:).+)$/;
+  const GO_PKG_HDR_RE = /^#\s+\S+\/\S+\s*$/;
+
+  const diagItems = [];
+  const diagGroups = new Map();
+  for (let i = 0; i < afterKotlin.length; ) {
+    // 2-line ESLint block: file header + 1+ indented `line:col warning|error msg rule`
+    if (ESLINT_FILE_RE.test(afterKotlin[i]) && i + 1 < afterKotlin.length && ESLINT_DIAG_RE.test(afterKotlin[i + 1])) {
+      const file = afterKotlin[i];
+      let j = i + 1;
+      const entries = [];
+      while (j < afterKotlin.length && ESLINT_DIAG_RE.test(afterKotlin[j])) {
+        const m = afterKotlin[j].match(ESLINT_DIAG_RE);
+        const msgKey = m[4] ? `${m[2]} ${m[3]} (${m[4]})` : `${m[2]} ${m[3]}`;
+        entries.push({ loc: `${file}:${m[1]}`, msgKey, raw: afterKotlin[j] });
+        j++;
+      }
+      if (entries.length === 1) {
+        const e = entries[0];
+        diagItems.push({ kind: 'diag', msgKey: e.msgKey, loc: e.loc, rawLines: [file, e.raw] });
+        if (!diagGroups.has(e.msgKey)) diagGroups.set(e.msgKey, []);
+        diagGroups.get(e.msgKey).push(e.loc);
+        i = j;
+        continue;
+      }
+    }
+    // Optional Go `# pkg` header followed immediately by a single-line Go diagnostic
+    if (GO_PKG_HDR_RE.test(afterKotlin[i]) && i + 1 < afterKotlin.length && ONE_LINE_DIAG_RE.test(afterKotlin[i + 1])) {
+      const m = afterKotlin[i + 1].match(ONE_LINE_DIAG_RE);
+      const loc = m[3] ? `${m[1]}(${m[3]})` : `${m[1]}:${m[2]}`;
+      const msgKey = m[4].trim();
+      diagItems.push({ kind: 'diag', msgKey, loc, rawLines: [afterKotlin[i], afterKotlin[i + 1]] });
+      if (!diagGroups.has(msgKey)) diagGroups.set(msgKey, []);
+      diagGroups.get(msgKey).push(loc);
+      i += 2;
       continue;
     }
-    const items = kwGroups.get(meta.msg);
-    if (items.length < 3) {
-      finalOut.push(afterGcc[i]);
+    const om = afterKotlin[i].match(ONE_LINE_DIAG_RE);
+    if (om) {
+      const loc = om[3] ? `${om[1]}(${om[3]})` : `${om[1]}:${om[2]}`;
+      const msgKey = om[4].trim();
+      diagItems.push({ kind: 'diag', msgKey, loc, rawLines: [afterKotlin[i]] });
+      if (!diagGroups.has(msgKey)) diagGroups.set(msgKey, []);
+      diagGroups.get(msgKey).push(loc);
+      i++;
       continue;
     }
-    if (!emittedKw.has(meta.msg)) {
-      emittedKw.add(meta.msg);
-      rules.add('compiler-diag');
-      folded = true;
-      finalOut.push(afterGcc[i].replace(/^\[#R\d+\]\s+/, ''));
-      const rest = items.slice(1);
-      const byBase = new Map();
-      for (const r of rest) {
-        if (!byBase.has(r.base)) byBase.set(r.base, []);
-        byBase.get(r.base).push(r.lineCol);
-      }
-      const parts = [];
-      for (const [base, lcList] of byBase.entries()) {
-        const shown = lcList.slice(0, 8).join(',');
-        const extra = lcList.length > 8 ? ` (+${lcList.length - 8} more)` : '';
-        parts.push(`${base}:${shown}${extra}`);
-      }
-      finalOut.push(`  [+${rest.length} more identical warnings: ${parts.join('; ')}]`);
+    diagItems.push({ kind: 'raw', rawLines: [afterKotlin[i++]] });
+  }
+
+  const hasDiagGroup = [...diagGroups.values()].some((locs) => locs.length >= 4);
+  if (!hasDiagGroup) {
+    return { lines: folded ? afterKotlin : lines, folded };
+  }
+
+  const emittedDiag = new Set();
+  const finalOut = [];
+  for (const item of diagItems) {
+    if (item.kind !== 'diag') {
+      finalOut.push(...item.rawLines);
+      continue;
     }
+    const locs = diagGroups.get(item.msgKey);
+    if (locs.length < 4) {
+      finalOut.push(...item.rawLines);
+      continue;
+    }
+    if (emittedDiag.has(item.msgKey)) continue;
+    emittedDiag.add(item.msgKey);
+    rules.add('compiler-diag');
+    folded = true;
+    finalOut.push(`[diag ×${locs.length}] ${item.msgKey}`);
+    // Pack locations cleanly (<=120 chars per line, 100% lossless)
+    let curLine = '  ';
+    for (let k = 0; k < locs.length; k++) {
+      const sep = curLine.length > 2 ? ', ' : '';
+      if (curLine.length > 2 && curLine.length + sep.length + locs[k].length > 120) {
+        finalOut.push(curLine);
+        curLine = `  ${locs[k]}`;
+      } else {
+        curLine += sep + locs[k];
+      }
+    }
+    if (curLine.length > 2) finalOut.push(curLine);
   }
   return { lines: finalOut, folded: true };
 }

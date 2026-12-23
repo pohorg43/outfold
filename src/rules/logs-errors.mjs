@@ -258,22 +258,67 @@ export function foldIsoLogHeaders(lines, rules) {
   //   `2026-12-11 23:58:21,662 [INFO] app.worker: started`
   const BRACKET_RE =
     /^(\d{4}-\d{2}-\d{2})([T ])(\d{2}:\d{2}):(\d{2}(?:[.,]\d{1,6})?)(?:\s*([+-]\d{2}:?\d{2}|Z))?\s+\[([A-Z]{4,8})\]\s+([A-Za-z_][\w.:/-]{2,100})(?:\s*[-:]\s+)(.*)$/;
+  // Format C (GitHub Actions / CI tab-prefixed ISO logs):
+  //   `windows-latest (Node 22)\tRun npm test\t2026-12-19T12:07:16.5414207Z message`
+  const CI_TAB_RE =
+    /^([^\t]{2,80})\t([^\t]{1,80})\t(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}):(\d{2}(?:\.\d{1,9})?)Z(?:\s(.*))?$/;
 
   // Fast O(1) probe on first 40 non-empty lines
   let cPipe = 0;
   let cBracket = 0;
+  let cCiTab = 0;
   let sampled = 0;
   for (let i = 0; i < lines.length && sampled < 40; i++) {
     const l = lines[i];
     if (!l || l.length < 28) continue;
-    const c0 = l.charCodeAt(0);
-    if (c0 < 48 || c0 > 57) {
-      sampled++;
+    sampled++;
+    if (l.includes('\t') && CI_TAB_RE.test(l)) {
+      cCiTab++;
       continue;
     }
-    sampled++;
+    const c0 = l.charCodeAt(0);
+    if (c0 < 48 || c0 > 57) continue;
     if (l.includes('|') && PIPE_RE.test(l)) cPipe++;
     else if (l.includes('[') && BRACKET_RE.test(l)) cBracket++;
+  }
+  if (cCiTab >= 4) {
+    const parsedCi = lines.map((l) => (l.includes('\t') ? l.match(CI_TAB_RE) : null));
+    const hits = parsedCi.filter(Boolean);
+    if (hits.length >= 6) {
+      const pairCounts = new Map();
+      const dateCounts = new Map();
+      const hmSet = new Set();
+      for (const m of hits) {
+        const pair = `${m[1]}\t${m[2]}`;
+        pairCounts.set(pair, (pairCounts.get(pair) || 0) + 1);
+        dateCounts.set(m[3], (dateCounts.get(m[3]) || 0) + 1);
+        hmSet.add(m[4]);
+      }
+      let bestPair = '', bestPairCnt = 0;
+      for (const [p, c] of pairCounts) if (c > bestPairCnt) { bestPair = p; bestPairCnt = c; }
+      let bestDate = '', bestDateCnt = 0;
+      for (const [d, c] of dateCounts) if (c > bestDateCnt) { bestDate = d; bestDateCnt = c; }
+      const singleHm = hmSet.size === 1;
+      const [job, step] = bestPair.split('\t');
+      const dateHdr = singleHm ? `${bestDate}T${[...hmSet][0]}Z` : `${bestDate}Z`;
+      const legend = `[iso-log ci job=${job} | step=${step} | date=${dateHdr}]`;
+      let savedEst = -(legend.length + 1);
+      const out = lines.map((l, idx) => {
+        const m = parsedCi[idx];
+        if (!m || m[3] !== bestDate) return l;
+        const ts = singleHm ? m[5] : `${m[4]}:${m[5]}`;
+        const samePair = `${m[1]}\t${m[2]}` === bestPair;
+        const pfx = samePair ? '' : `[${m[1]} / ${m[2]}] `;
+        const msg = m[6] ?? '';
+        const compact = `${pfx}${ts}${msg ? ` ${msg}` : ''}`;
+        savedEst += l.length - compact.length;
+        return compact;
+      });
+      if (savedEst >= 80) {
+        rules.add('iso-log-hdr');
+        return [legend, ...out];
+      }
+    }
   }
   const fmt = cPipe >= 3 && cPipe >= cBracket ? 'pipe' : cBracket >= 3 ? 'bracket' : '';
   if (!fmt) return lines;

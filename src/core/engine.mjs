@@ -16,7 +16,7 @@ import { detectAlreadyFiltered } from '../policy/foreign-filters.mjs';
 
 import { ANSI_RE, DIVIDER_RE, foldCarriageReturns, foldLongLine, trimTrailingHorizWs, collapsePaddingOutsideQuotes, collapseDotLeaders, foldLsLongListings, revealHiddenUnicode } from '../rules/terminal.mjs';
 import { foldRepeatedDeepPathPrefix, foldRepeatedUrlPrefix, foldRepeatedSymbols, foldRepeatedLiterals, foldDelimitedTableDict, foldRepeatedLinePrefixes, foldGrepByFile, foldSameValueSuffixRuns, foldPathTree, foldDiffHeaders, foldSearchResults } from '../rules/paths-dicts.mjs';
-import { tryCompactJsonBlock, compactEmbeddedJsonBlocks, foldAsciiTables, foldStructRecords, foldXmlTables, foldWebMarkdown } from '../rules/structured.mjs';
+import { tryCompactJsonBlock, compactEmbeddedJsonBlocks, foldAsciiTables, foldSpaceTables, foldStructRecords, foldXmlTables, foldWebMarkdown } from '../rules/structured.mjs';
 import { foldPipSatisfied, dedupPythonWarnings, foldPytestPassed, foldGradleTasks, foldAptProgress, foldBuildProgress, foldDotnetMsbuild, foldDockerBuildkit, foldTestRunners, foldBlockProgress, foldCompilerDiagnostics } from '../rules/builds-tests.mjs';
 import { foldSyslogHeaders, foldLogcatHeaders, foldIsoLogHeaders, foldAccessLogHeaders, foldGitLog, gitLogShortIds, foldRepeatedLongLines, normalizeLogSignature, foldFsErrorFloods, foldAccidentalUsageWalls, foldNumericTemplates, extractVerbatimHashes, foldCrossOutputRepeats } from '../rules/logs-errors.mjs';
 import { foldPythonTracebacks, foldJvmStackTraces, foldNodeStackTraces, foldPsAndJvmNoise, foldPsProcessRows } from '../rules/stacks-procs.mjs';
@@ -384,6 +384,8 @@ export function createEngine(config = {}, deps = {}) {
             lines = at.lines;
             if (at.usedSmartTsv) needsRawRecall = true;
           }
+          const st = foldSpaceTables(lines, rules);
+          if (st.changed) lines = st.lines;
         }
       }
       if (allow('repeat-long-line')) lines = foldRepeatedLongLines(lines, rules);
@@ -558,7 +560,11 @@ export function createEngine(config = {}, deps = {}) {
         }
       };
       runSmartFold(allow('fs-err-fold'), foldFsErrorFloods, !isDiff);
-      if (allow('pip-satisfied')) lines = foldPipSatisfied(lines, rules);
+      if (allow('pip-satisfied')) {
+        const before = lines;
+        lines = foldPipSatisfied(lines, rules);
+        if (lines !== before && rules.has('pip-satisfied') && rawChars >= 1200) needsRawRecall = true;
+      }
       if (allow('py-warn-dedup')) lines = dedupPythonWarnings(lines, rules);
       if (allow('pytest-passed')) lines = foldPytestPassed(lines, rules);
       if (allow('gradle-tasks')) {
@@ -572,7 +578,11 @@ export function createEngine(config = {}, deps = {}) {
       runSmartFold(allow('block-progress'), foldBlockProgress, !isDiff);
       runSmartFold(allow('compiler-diag'), foldCompilerDiagnostics, !isDiff);
       runSmartFold(allow('javap-boiler'), foldJavapBoilerplate, !isDiff);
-      if (allow('build-progress')) lines = foldBuildProgress(lines, rules);
+      if (allow('build-progress')) {
+        const before = lines;
+        lines = foldBuildProgress(lines, rules);
+        if (lines !== before && rules.has('build-progress') && rawChars >= 1200) needsRawRecall = true;
+      }
       if (allow('apt-progress')) lines = foldAptProgress(lines, rules);
       if (!isDiff && allow('usage-wall')) {
         const uw = foldAccidentalUsageWalls(lines, rules, ctx.cmd || '');

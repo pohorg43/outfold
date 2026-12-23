@@ -30,8 +30,8 @@ export const CATEGORIES = Object.freeze([
     rules: ['json-compact', 'embedded-json', 'json-table', 'ndjson-table', 'xml-table', 'ascii-table', 'struct-table', 'web-clean'],
     title: { ru: 'Структурированные данные и веб', en: 'Structured Data, Tables & Web' },
     desc: {
-      ru: 'Компактный JSON, Struct(k=v), Markdown/web очистка (lossless) + JSON/NDJSON/XML/ASCII таблицы в TSV (smart)',
-      en: 'JSON compaction, Struct(k=v) & web/Markdown cleanup (lossless) + JSON/NDJSON/XML/ASCII tables to TSV (smart)'
+      ru: 'Компактный JSON, Struct(k=v), CLI-таблицы (kubectl/top/df), Markdown/web очистка (lossless) + JSON/NDJSON/XML/ASCII таблицы в TSV (smart)',
+      en: 'JSON compaction, Struct(k=v), whitespace CLI tables (kubectl/top/df) & web/Markdown cleanup (lossless) + JSON/NDJSON/XML/ASCII tables to TSV (smart)'
     }
   },
   {
@@ -40,8 +40,8 @@ export const CATEGORIES = Object.freeze([
     rules: ['gradle-tasks', 'dotnet-msbuild', 'docker-buildkit', 'test-runners', 'compiler-diag', 'build-progress', 'block-progress', 'pytest-passed', 'pip-satisfied', 'apt-progress', 'py-warn-dedup'],
     title: { ru: 'Сборки, пакеты и тесты', en: 'Builds, Packages & Tests' },
     desc: {
-      ru: 'Gradle, .NET/MSBuild, Docker BuildKit, pytest/cargo/go/jest, rustc/clippy/gcc, winget, pip, apt, Maven',
-      en: 'Gradle, .NET/MSBuild, Docker BuildKit, pytest/cargo/go/jest, rustc/clippy/gcc, winget, pip, apt, Maven'
+      ru: 'Gradle, Maven, .NET/MSBuild, Docker BuildKit, Vite/Next, pytest/cargo/go/jest, rustc/clippy/gcc/eslint/ruff/tsc, pip/uv/poetry/bun/npm/yarn, apt, winget',
+      en: 'Gradle, Maven, .NET/MSBuild, Docker BuildKit, Vite/Next, pytest/cargo/go/jest, rustc/clippy/gcc/eslint/ruff/tsc, pip/uv/poetry/bun/npm/yarn, apt, winget'
     }
   },
   {
@@ -50,8 +50,8 @@ export const CATEGORIES = Object.freeze([
     rules: ['logcat-hdr', 'iso-log-hdr', 'syslog-hdr', 'access-log-hdr', 'git-log', 'repeat-lines', 'repeat-long-line', 'log-dedup', 'fs-err-fold', 'usage-wall', 'pipe-warn', 'numeric-template', 'cross-output-dedup'],
     title: { ru: 'Логи, дубли и лавины ошибок', en: 'Logs, Duplicates & Errors' },
     desc: {
-      ru: 'Шапки logcat/ISO/syslog/access-log, git-log, повторы строк (lossless) + дедупликация логов, Permission denied и usage-стены (smart)',
-      en: 'logcat/ISO/syslog/access-log headers, git-log & line repeats (lossless) + log dedup, fs error floods & usage walls (smart)'
+      ru: 'Шапки logcat/ISO/CI-табов/syslog/access-log, git-log, повторы строк (lossless) + дедупликация логов, Permission denied и usage-стены (smart)',
+      en: 'logcat/ISO/CI-tab/syslog/access-log headers, git-log & line repeats (lossless) + log dedup, fs error floods & usage walls (smart)'
     }
   },
   {

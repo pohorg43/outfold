@@ -262,6 +262,11 @@ function findNestedQualifyingArray(node, path = [], depth = 0) {
         continue;
       }
     }
+    if (Array.isArray(v) && v.length === 1 && v[0] && typeof v[0] === 'object' && !Array.isArray(v[0]) && depth + 1 < 3) {
+      const sub = findNestedQualifyingArray(v[0], [...nextPath, 0], depth + 1);
+      if (sub && (!best || sub.score > best.score)) best = sub;
+      continue;
+    }
     if (v && typeof v === 'object' && !Array.isArray(v) && depth + 1 < 3) {
       const sub = findNestedQualifyingArray(v, nextPath, depth + 1);
       if (sub && (!best || sub.score > best.score)) best = sub;
@@ -273,6 +278,9 @@ function findNestedQualifyingArray(node, path = [], depth = 0) {
 function cloneReplacingPath(node, targetPath, replacement, depth = 0) {
   if (depth === targetPath.length) return replacement;
   const key = targetPath[depth];
+  if (Array.isArray(node)) {
+    return node.map((el, idx) => (idx === key ? cloneReplacingPath(el, targetPath, replacement, depth + 1) : el));
+  }
   const out = {};
   for (const [k, v] of Object.entries(node)) {
     out[k] = k === key ? cloneReplacingPath(v, targetPath, replacement, depth + 1) : v;
@@ -840,6 +848,99 @@ export function foldAsciiTables(lines, rules, mode = 'smart') {
   }
 
   return { lines: changed ? out : lines, changed, usedSmartTsv };
+}
+
+/**
+ * STRICT (100% lossless): Compresses whitespace-aligned CLI tables with an UPPERCASE header row
+ * (`kubectl get pods/nodes/svc`, `top`, `docker ps`, `df -h`, `lsof`, `ss`, `netstat`, `helm list`)
+ * by hoisting constant columns (`const:`) and dominant >=75% default columns (`default:`, marked `·` in rows).
+ * Anomalous rows (e.g. CrashLoopBackOff pods) show their differing values verbatim.
+ */
+export function foldSpaceTables(lines, rules) {
+  if (lines.length < 7) return { lines, changed: false };
+  const HDR_TOKEN_RE = /^(?:[A-Z%][A-Z0-9_%+./-]{0,18})$/;
+  const SKIP_HDR_RE = /^\[(?:table|csv-dict|tsv-dict|iso-log|logcat|JSON|NDJSON)/;
+  const out = [];
+  let changed = false;
+
+  for (let i = 0; i < lines.length; ) {
+    const hdrLine = lines[i];
+    if (SKIP_HDR_RE.test(hdrLine) || hdrLine.includes('\t')) {
+      out.push(lines[i++]);
+      continue;
+    }
+    const trimmedHdr = hdrLine.trim();
+    const cols = trimmedHdr ? trimmedHdr.split(/\s+/) : [];
+    const colCount = cols.length;
+    if (colCount >= 4 && colCount <= 16 && cols.every((c) => HDR_TOKEN_RE.test(c) && /[A-Z]/.test(c))) {
+      // Collect contiguous data rows with matching token count
+      let j = i + 1;
+      const rows = [];
+      while (j < lines.length) {
+        const dl = lines[j];
+        if (!dl || !dl.trim() || SKIP_HDR_RE.test(dl)) break;
+        const cells = dl.trim().split(/\s+/);
+        if (cells.length !== colCount) break;
+        rows.push(cells);
+        j++;
+      }
+      if (rows.length >= 6) {
+        const constParts = [];
+        const defaultParts = [];
+        const defaultCols = [];
+        const keepCols = [];
+        for (let c = 0; c < colCount; c++) {
+          const freq = new Map();
+          for (const r of rows) freq.set(r[c], (freq.get(r[c]) || 0) + 1);
+          let bestVal = '';
+          let bestCnt = 0;
+          for (const [v, cnt] of freq.entries()) {
+            if (cnt > bestCnt) {
+              bestVal = v;
+              bestCnt = cnt;
+            }
+          }
+          if (bestCnt === rows.length && bestVal.length <= 40) {
+            constParts.push(`${cols[c]}=${bestVal}`);
+          } else if (bestCnt >= Math.ceil(rows.length * 0.75) && bestCnt >= 5 && bestVal.length <= 40) {
+            defaultCols.push({ c, name: cols[c], val: bestVal });
+            defaultParts.push(`${cols[c]}=${bestVal}`);
+          } else {
+            keepCols.push(c);
+          }
+        }
+        if ((constParts.length > 0 || defaultParts.length > 0) && keepCols.length >= 1) {
+          const notes = [];
+          if (constParts.length) notes.push(`const: ${constParts.join(', ')}`);
+          if (defaultParts.length) notes.push(`default: ${defaultParts.join(', ')}`);
+          const marker = `[table: ${rows.length} rows | ${notes.join(' | ')}]`;
+          const headerRow = keepCols.map((c) => cols[c]).join('\t');
+          const bodyRows = rows.map((r) => {
+            const base = keepCols.map((c) => r[c]).join('\t');
+            if (!defaultCols.length) return base;
+            const diffs = [];
+            for (const d of defaultCols) {
+              if (r[d.c] !== d.val) diffs.push(`${d.name}=${r[d.c]}`);
+            }
+            return diffs.length ? `${base}\t! ${diffs.join(' ')}` : base;
+          });
+          let rawLen = hdrLine.length + 1;
+          for (let k = i + 1; k < j; k++) rawLen += lines[k].length + 1;
+          const block = [marker, headerRow, ...bodyRows];
+          const newLen = block.reduce((s, l) => s + l.length + 1, 0);
+          if (newLen < rawLen * 0.85 && rawLen - newLen >= 100) {
+            rules.add('ascii-table');
+            changed = true;
+            out.push(...block);
+            i = j;
+            continue;
+          }
+        }
+      }
+    }
+    out.push(lines[i++]);
+  }
+  return { lines: changed ? out : lines, changed };
 }
 
 /**

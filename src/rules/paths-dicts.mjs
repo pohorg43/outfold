@@ -65,10 +65,10 @@ export function foldRepeatedDeepPathPrefix(text, rules, allow = () => true, home
       }
     }
 
-    // Windows backslash directory paths: absolute (`C:\...`, `~\...`) AND relative (`src\MyApp.Core\Services\`)
+    // Windows backslash directory paths: absolute (`C:\...`, `~\...`, `\\?\C:\...`, `\\server\share\...`) AND relative (`src\MyApp.Core\Services\`)
     if (srcText.includes('\\')) {
       const winPathRe =
-        /(?:^|[\s:'"(,])((?:[A-Za-z]:|~|[A-Za-z0-9._-]{2,})(?:\\[A-Za-z0-9._-]{2,}(?: [A-Za-z0-9._-]+)*){2,}\\)/g;
+        /(?:^|[\s:'"(,])((?:\\\\(?:\?\\(?:UNC\\)?[A-Za-z]:|[A-Za-z0-9._-]+\\[A-Za-z0-9._-]+)|[A-Za-z]:|~|[A-Za-z0-9._-]{2,})(?:\\[A-Za-z0-9._-]+(?: [A-Za-z0-9._-]+)*){2,}\\)/g;
       let wm;
       while ((wm = winPathRe.exec(srcText)) !== null) {
         let cand = wm[1];
@@ -517,7 +517,7 @@ export function foldGrepByFile(lines, rules) {
   const parseLine = (l) => {
     if (!l || l.length < 14 || (!l.includes('/') && !l.includes('\\') && !l.includes('.'))) return null;
     const m = l.match(GREP_RE);
-    if (m && isLikelyFile(m[1])) {
+    if (m && isLikelyFile(m[1]) && (m[2] !== '-' || /\.[a-zA-Z0-9]{1,8}$/.test(m[1]))) {
       return { fp: m[1], body: `${m[3]}${m[2]}${m[4]}` };
     }
     const pm = l.match(PAREN_DIAG_RE);
@@ -1008,8 +1008,14 @@ export function foldSearchResults(lines, rules, ctx = {}) {
   if (cur.header !== null || cur.body.length) sections.push(cur);
 
   const out = [];
+  const seenHits = new Map();
+  let queryIdx = 0;
   for (const sec of sections) {
-    if (sec.header !== null) out.push(sec.header);
+    if (sec.header !== null) {
+      out.push(sec.header);
+      const qNum = sec.header.match(/^## Query (\d+)/);
+      queryIdx = qNum ? Number(qNum[1]) : queryIdx + 1;
+    }
     // Group body into file blocks + loose lines
     const blocks = [];
     let curFile = null;
@@ -1086,7 +1092,14 @@ export function foldSearchResults(lines, rules, ctx = {}) {
           emittedCode.add(e.code);
           out.push(`${codeNums.get(e.code).join(',')}: ${e.code}`);
         } else {
-          out.push(`${e.num}${e.sep} ${e.code}`);
+          const hitKey = hasQueryHdr && e.sep === ':' && e.code.length >= 44 ? `${b.data.path}\0${e.num}\0${e.code}` : '';
+          const prevQ = hitKey ? seenHits.get(hitKey) : 0;
+          if (prevQ && prevQ !== queryIdx) {
+            out.push(`${e.num}: (= see Q${prevQ})`);
+          } else {
+            if (hitKey && queryIdx) seenHits.set(hitKey, queryIdx);
+            out.push(`${e.num}${e.sep} ${e.code}`);
+          }
         }
       }
     }
