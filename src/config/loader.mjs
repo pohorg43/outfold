@@ -97,6 +97,9 @@ function resolveConfig({ host = '', cwd = process.cwd(), env = process.env, conf
   if (rawEn !== undefined) cfg.rawCache.enabled = rawEn;
   if (env.OUTFOLD_RAW_CACHE_DIR !== undefined) cfg.rawCache.dir = String(env.OUTFOLD_RAW_CACHE_DIR).trim();
 
+  const dbgEn = parseBool(env.OUTFOLD_DEBUG_LOG);
+  if (dbgEn !== undefined) cfg.debugLog.enabled = dbgEn;
+
   const rtkEn = parseBool(env.OUTFOLD_RTK);
   if (rtkEn !== undefined) {
     cfg.integrations.rtk.enabled = rtkEn;

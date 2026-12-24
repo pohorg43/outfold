@@ -108,11 +108,15 @@ async function main() {
     cmdConfigExport,
     cmdConfigImport,
     cmdConfigLimits,
+    cmdDebugLog,
+    cmdDiagExport,
     cmdDoctor,
     cmdInit,
     cmdUninstall,
     collectStatsReport,
+    formatDebugLogLines,
     formatLimitsLines,
+    formatRtkProgress,
     formatStatsLines,
     runInteractiveTui,
     VERSION
@@ -139,7 +143,9 @@ async function main() {
       '  outfold config export [file] [--patterns-only]  Export portable config/patterns JSON',
       '  outfold config import <file> [--replace] [--project]  Import global or .outfold.json preset',
       '  outfold stats [--json]                     Show lifetime totals, recent savings & cache status',
-      '  outfold doctor [--json]                    Check runtime, hooks, plugins & effective limits',
+      '  outfold doctor [--json] [--export [file]]  Check runtime, hooks, plugins & export diagnostics',
+      '  outfold diag [file] [--json] [--share|--no-share]  Export offline anonymized diagnostics bundle',
+      '  outfold logs [on|off|status|clear] [--tail N] [--json]  Toggle or inspect local decision log',
       '  outfold rtk [install|status]               Manage optional RTK integration',
       '  outfold uninstall [--yes] [--dry-run]      Remove host delegates & shared runtime'
     ].join('\n'));
@@ -189,6 +195,56 @@ async function main() {
     return;
   }
 
+  if (cmd === 'logs') {
+    const { stripAnsi } = await import('../src/cli/tui.mjs');
+    const sub = args[1] && !args[1].startsWith('-') ? args[1] : 'tail';
+    if (!['on', 'off', 'status', 'clear', 'tail'].includes(sub)) {
+      console.error('Usage: outfold logs [on|off|status|clear] [--tail N] [--json]');
+      process.exit(2);
+    }
+    const tail = Number(flagValue('--tail') || 30);
+    const res = cmdDebugLog({ action: sub, tail });
+    if (flag('--json')) {
+      console.log(JSON.stringify({
+        enabled: res.cfg.debugLog.enabled,
+        maxKb: res.cfg.debugLog.maxKb,
+        entries: res.stats.entries,
+        bytes: res.stats.bytes,
+        events: res.events
+      }, null, 2));
+      return;
+    }
+    if (sub === 'on' || sub === 'off') {
+      console.log(`[OK] Detailed decision log is now ${sub.toUpperCase()} (local anonymized metadata only).`);
+      return;
+    }
+    if (sub === 'clear') {
+      console.log(res.cleared.removed ? `[OK] Cleared decision log (${res.cleared.freedBytes} B freed).` : '[OK] Decision log is already empty.');
+      return;
+    }
+    const out = (line) => console.log(process.stdout.isTTY ? line : stripAnsi(line));
+    out(`outfold v${VERSION} — Detailed Decision Log`);
+    for (const ln of formatDebugLogLines(res.events, res.stats, res.cfg)) out(ln);
+    return;
+  }
+
+  if (cmd === 'diag' || (cmd === 'doctor' && flag('--export'))) {
+    const outFile = args.slice(1).find((a) => !a.startsWith('-')) || '';
+    const format = flag('--json') ? 'json' : '';
+    const share = flag('--no-share') ? false : flag('--share') ? true : 'auto';
+    const res = cmdDiagExport({ outFile, format, share });
+    const kb = res.bytes >= 1024 ? `${(res.bytes / 1024).toFixed(1)} KB` : `${res.bytes} B`;
+    const dbgPart = res.debugEvents ? `, ${res.debugEvents} log events` : '';
+    console.log(`[OK] Exported offline diagnostics (${res.format}, ${kb}, ${res.rows} stat rows${dbgPart}) -> ${res.outFile}`);
+    console.log('     Anonymized: no raw command outputs, secrets, usernames, or CLI arguments.');
+    if (res.share?.shared) {
+      console.log(`[OK] ${res.share.message}`);
+    } else if (res.share?.message && (flag('--share') || res.share.attempted)) {
+      console.log(`[!!] Share skipped: ${res.share.message}`);
+    }
+    return;
+  }
+
   if (cmd === 'doctor') {
     const doc = cmdDoctor();
     if (flag('--json')) {
@@ -213,7 +269,13 @@ async function main() {
     const sub = args[1] || 'status';
     if (sub === 'install') {
       const { installLatestRtkDev } = await import('../src/integrations/rtk-installer.mjs');
-      const res = await installLatestRtkDev({ existingBin: findRtkBin() });
+      const res = await installLatestRtkDev({
+        existingBin: findRtkBin(),
+        onProgress: (stage) => {
+          const p = formatRtkProgress(stage);
+          console.error(`  ... ${p.message}${p.detail ? ` (${p.detail})` : ''}`);
+        }
+      });
       console.log(`[OK] Installed RTK ${res.tag} (${res.versionBanner || 'verified'}) -> ${res.dest} (sha256=${res.sha256Verified})`);
     } else {
       const bin = findRtkBin();

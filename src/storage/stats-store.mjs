@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveRuntimePaths } from '../config/paths.mjs';
-import { countTokensMetrics, MAX_TOKENIZER_CHARS } from '../metrics/tokenizer.mjs';
+import { countTokensMetrics, MAX_SYNC_TOKENIZER_CHARS, MAX_TOKENIZER_CHARS } from '../metrics/tokenizer.mjs';
 import { splitTopLevelSegments, stripLeadingEnv } from '../policy/shell-policy.mjs';
 import { sameHandoff, scratchDir } from './scratch.mjs';
 import { enqueueStat, flushStats, loadCheckpoint, publishTokens } from './stats-journal.mjs';
@@ -21,6 +21,7 @@ function emptyTotals() {
     schemaVersion: 1,
     cmds: 0,
     compressedCmds: 0,
+    rtkCmds: 0,
     rawChars: 0,
     outChars: 0,
     savedChars: 0,
@@ -71,6 +72,7 @@ function addRow(saved, row) {
 
   totals.cmds++;
   if (sav > 0) totals.compressedCmds++;
+  if (row.usedRtk) totals.rtkCmds = (totals.rtkCmds || 0) + 1;
   totals.rawChars += raw;
   totals.outChars += out;
   totals.savedChars += sav;
@@ -88,9 +90,10 @@ function addRow(saved, row) {
   for (const r of row.rules || []) totals.rules[r] = (totals.rules[r] || 0) + 1;
 
   const host = String(row.host || 'cli');
-  const hb = totals.byHost[host] || { cmds: 0, compressed: 0, raw: 0, out: 0, saved: 0, rawTokens: 0, outTokens: 0, savedTokens: 0, tokenized: 0 };
+  const hb = totals.byHost[host] || { cmds: 0, compressed: 0, rtkCmds: 0, raw: 0, out: 0, saved: 0, rawTokens: 0, outTokens: 0, savedTokens: 0, tokenized: 0 };
   hb.cmds++;
   if (sav > 0) hb.compressed++;
+  if (row.usedRtk) hb.rtkCmds = (hb.rtkCmds || 0) + 1;
   hb.raw += raw;
   hb.out += out;
   hb.saved += sav;
@@ -194,8 +197,9 @@ export function readLowSavingsCandidates(limit = 6, env = process.env) {
       const out = Number(row.outChars || 0);
       if (raw < 400) continue;
       const key = describeCommandBucket(row.cmd, row.tool);
-      const b = buckets.get(key) || { bucket: key, runs: 0, raw: 0, out: 0 };
+      const b = buckets.get(key) || { bucket: key, runs: 0, rtkRuns: 0, raw: 0, out: 0 };
       b.runs++;
+      if (row.usedRtk) b.rtkRuns++;
       b.raw += raw;
       b.out += out;
       buckets.set(key, b);
@@ -208,7 +212,7 @@ export function readLowSavingsCandidates(limit = 6, env = process.env) {
 }
 
 function storeStat(
-  { host = 'cli', mode = 'smart', tool = 'shell', rawChars = 0, outChars = 0, savedChars = 0, rules = [], cmd = '' },
+  { host = 'cli', mode = 'smart', tool = 'shell', rawChars = 0, outChars = 0, savedChars = 0, rules = [], cmd = '', usedRtk = false },
   env, tokenMetrics, startWorker
 ) {
   if (!rawChars || rawChars <= 0) return false;
@@ -224,6 +228,7 @@ function storeStat(
       savedChars: Math.max(0, savedChars || 0),
       ...tokenMetrics,
       rules: Array.isArray(rules) ? rules : [],
+      ...(usedRtk ? { usedRtk: true } : {}),
       cmd: String(cmd || '').replace(/\s+/g, ' ').slice(0, 90)
     };
     const detached = enqueueStat(paths, row, startWorker);
@@ -239,7 +244,8 @@ function skipped() {
 }
 
 export function recordStat(stat, env = process.env) {
-  const metrics = stat.skipTokenizer ? skipped() : countTokensMetrics(stat.rawText, stat.cleanedText);
+  const maxChars = Number.isFinite(stat?.maxTokenizerChars) ? stat.maxTokenizerChars : MAX_SYNC_TOKENIZER_CHARS;
+  const metrics = stat.skipTokenizer ? skipped() : countTokensMetrics(stat.rawText, stat.cleanedText, { maxChars });
   storeStat(stat, env, metrics);
   return metrics;
 }
@@ -296,7 +302,10 @@ export function recordStatDetached(stat, env = process.env) {
     Math.max(stat.rawText.length, stat.cleanedText.length) <= MAX_TOKENIZER_CHARS;
 
   if (env.OUTFOLD_SYNC_TOKENIZER === '1' || !shouldTokenize) {
-    recordStat(stat, env);
+    recordStat(
+      env.OUTFOLD_SYNC_TOKENIZER === '1' ? { ...stat, maxTokenizerChars: MAX_TOKENIZER_CHARS } : stat,
+      env
+    );
     return false;
   }
   return storeStat(stat, env, skipped(), id => startTokenizer(id, stat, env));

@@ -78,9 +78,18 @@ export function createEngine(config = {}, deps = {}) {
         }
       }
       const changed = output !== rawText;
+      const finalReason = changed
+        ? (rules.has('head-tail-fold') || rules.has('diff-budget') ? 'budget-folded' : 'rules-applied')
+        : (reason || 'no-rule-matched');
+      const rawCacheStatus = changed && rawPath
+        ? 'saved'
+        : rawInfo?.skippedReason
+          ? `skipped:${rawInfo.skippedReason}`
+          : 'none';
       const result = {
         text: output, changed, rawChars, outChars: output.length, savedChars: rawChars - output.length,
-        rules: changed ? [...rules] : [], rawPath: changed ? rawPath : ''
+        rules: changed ? [...rules] : [], rawPath: changed ? rawPath : '',
+        reason: finalReason, rawCacheStatus
       };
       if (ctx._subChunk) {
         result.needsRawRecall = changed && needsRawRecall;
@@ -97,7 +106,7 @@ export function createEngine(config = {}, deps = {}) {
       return result;
     };
     const unchanged = (reason = 'protected-input') => finish(rawText, reason);
-    if (mode === 'off') return unchanged();
+    if (mode === 'off') return unchanged('mode-off');
 
     // Code Mode protection: leave valid whole JSON byte-for-byte intact
     if (ctx.preserveJson === true) {

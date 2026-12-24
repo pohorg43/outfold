@@ -6,6 +6,7 @@
 
 const ESC = '\x1b[';
 const ANSI_STRIP_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 export const S = Object.freeze({
   reset: `${ESC}0m`,
@@ -90,10 +91,18 @@ export function renderTable(headers, rows, maxWidth) {
 export class TuiScreen {
   constructor() {
     this.active = false;
+    this._spinnerTimer = null;
     this._onSignal = () => {
       this.leave();
       process.exit(130);
     };
+  }
+
+  _stopSpinner() {
+    if (this._spinnerTimer) {
+      clearInterval(this._spinnerTimer);
+      this._spinnerTimer = null;
+    }
   }
 
   enter() {
@@ -105,6 +114,7 @@ export class TuiScreen {
   }
 
   leave() {
+    this._stopSpinner();
     if (!this.active) return;
     this.active = false;
     try {
@@ -203,5 +213,87 @@ export class TuiScreen {
     const panel = renderPanel({ title: `${S.white}${title}${S.reset}`, lines: bodyLines });
     this.draw([headerFn(), '', panel, '', `${S.dim}Press any key to return…${S.reset}`].join('\n'));
     await this.readKey();
+  }
+
+  async withSpinner({ headerFn, title = 'Working', message = 'Please wait…', task }) {
+    let frame = 0;
+    let currentMsg = String(message || 'Please wait…');
+    let currentDetail = '';
+    const startedAt = Date.now();
+
+    const render = () => {
+      if (!this.active) return;
+      const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+      const glyph = `${S.cyanBold}${SPINNER_FRAMES[frame % SPINNER_FRAMES.length]}${S.reset}`;
+      const lines = [`${glyph} ${S.white}${currentMsg}${S.reset} ${S.dim}(${elapsed}s)${S.reset}`];
+      if (currentDetail) lines.push(`  ${S.dim}${currentDetail}${S.reset}`);
+      const panel = renderPanel({
+        title: `${S.white}${title}${S.reset}`,
+        subtitle: `${S.dim}running…${S.reset}`,
+        lines
+      });
+      this.draw([headerFn(), '', panel].join('\n'));
+    };
+
+    const update = (msg, detail = '') => {
+      if (msg !== undefined && msg !== null) currentMsg = String(msg);
+      if (detail !== undefined) currentDetail = String(detail || '');
+      render();
+    };
+
+    render();
+    this._stopSpinner();
+    this._spinnerTimer = setInterval(() => {
+      frame++;
+      render();
+    }, 90);
+    try {
+      // Yield one tick so even short/synchronous tasks paint the progress indicator first.
+      await new Promise((resolve) => setTimeout(resolve, 16));
+      return await task(update);
+    } finally {
+      this._stopSpinner();
+    }
+  }
+
+  async promptNumber({ headerFn, prompt, current, min, max, unit = '', hint = '' }) {
+    let value = String(current ?? '');
+    let error = '';
+    const rangeHint = `${min}..${max}${unit ? ` ${unit}` : ''}`;
+
+    while (true) {
+      const lines = [
+        `${S.cyanBold}?${S.reset} ${S.white}${prompt}${S.reset} ${S.dim}(${rangeHint})${S.reset}`,
+        ...(hint ? [`  ${S.dim}${hint}${S.reset}`] : []),
+        '',
+        `  ${S.cyanBold}>${S.reset} ${S.white}${value}${S.reset}${S.cyan}▏${S.reset}${unit ? ` ${S.dim}${unit}${S.reset}` : ''}`,
+        ...(error ? ['', `  ${S.red}! ${error}${S.reset}`] : [])
+      ];
+      const panel = renderPanel({
+        title: `${S.white}Enter Value${S.reset}`,
+        subtitle: `${S.dim}digits · backspace · enter save · esc cancel${S.reset}`,
+        lines
+      });
+      this.draw([headerFn(), '', panel].join('\n'));
+
+      const key = await this.readKey();
+      if (key === 'ctrl-c' || key === 'escape') return null;
+      if (key === 'enter') {
+        const trimmed = value.trim();
+        const num = Number(trimmed);
+        if (!trimmed || !Number.isInteger(num) || num < min || num > max) {
+          error = `Enter a whole number between ${min} and ${max}.`;
+          continue;
+        }
+        return num;
+      }
+      if (key === '\x7f' || key === '\b') {
+        value = value.slice(0, -1);
+        error = '';
+      } else if (/^\d+$/.test(key)) {
+        if (value.length < 6) value += key;
+        error = '';
+      }
+    }
   }
 }

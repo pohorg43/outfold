@@ -211,15 +211,18 @@ export async function installLatestRtkDev({
   onProgress = null
 } = {}) {
   const log = typeof onProgress === 'function' ? onProgress : () => {};
+  log('fetching');
   const rel = await fetchLatestRtkDevRelease({ platform, arch, apiUrl, fetchImpl, timeoutMs: Math.min(timeoutMs, 15000) });
   log(`release:${rel.tag}:${rel.assetName}`);
 
+  log('downloading');
   const dlHeaders = { 'User-Agent': 'outfold-installer' };
   const archiveRes = await fetchWithTimeout(rel.downloadUrl, fetchImpl, dlHeaders, timeoutMs);
   const archiveBuf = Buffer.from(await archiveRes.arrayBuffer());
 
   let sha256Verified = false;
   if (rel.checksumsUrl) {
+    log('verifying');
     const csRes = await fetchWithTimeout(rel.checksumsUrl, fetchImpl, dlHeaders, Math.min(timeoutMs, 15000));
     const csText = await csRes.text();
     const expected = parseChecksumForAsset(csText, rel.assetName);
@@ -239,6 +242,7 @@ export async function installLatestRtkDev({
     fs.mkdirSync(extractDir, { recursive: true });
     fs.writeFileSync(archivePath, archiveBuf);
 
+    log('extracting');
     extractArchive(archivePath, rel.assetName, extractDir);
 
     const exeName = platform === 'win32' ? 'rtk.exe' : 'rtk';
@@ -253,12 +257,14 @@ export async function installLatestRtkDev({
     // Smoke-test before touching the user's destination
     let versionBanner = '';
     if (platform === process.platform && arch === process.arch) {
+      log('testing');
       versionBanner = getRtkVersionBanner(extractedBin);
       if (!versionBanner) {
         throw new Error(`Downloaded RTK binary failed execution check (--version)`);
       }
     }
 
+    log('installing');
     const dest = targetPath || resolveRtkInstallTarget(existingBin);
     const destDir = path.dirname(dest);
     fs.mkdirSync(destDir, { recursive: true });

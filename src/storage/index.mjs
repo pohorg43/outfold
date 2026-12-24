@@ -26,3 +26,11 @@ export {
   recordStat,
   recordStatDetached
 } from './stats-store.mjs';
+
+export {
+  computeOutputShape,
+  recordDebugEvent,
+  readDebugEvents,
+  getDebugLogStats,
+  clearDebugLog
+} from './debug-log.mjs';

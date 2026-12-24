@@ -41,7 +41,9 @@ outfold run -- cargo test             # run the executable with its arguments
 cat build.log | outfold filter        # filter stdin -> stdout
 outfold stats [--json]                # exact cl100k_base savings, cache & RTK summary
 outfold config limits [--json]        # effective limits and sources for the CLI and six hosts
-outfold doctor [--json]               # verify runtime, hooks & foreign-plugin compatibility
+outfold doctor [--json] [--export [file]]  # verify runtime, hooks, conflicts & export offline diagnostics
+outfold diag [file] [--json] [--no-share]  # export anonymized offline diagnostics (.zip/.json; Android share)
+outfold logs [on|off|status|clear]         # optional local anonymized decision log (off by default)
 outfold rtk install                   # optional: install SHA-256 verified RTK dev build
 outfold uninstall --yes               # remove all host delegates & shared runtime
 ```
@@ -118,6 +120,6 @@ A `non-applicable preview` is not a patch. It may contain whole hunks and quoted
 
 ## Metrics & License
 
-`outfold stats` measures changed outputs (up to 1M chars) using a vendored minimal subset of `gpt-tokenizer` (`cl100k_base`, MIT) — in-process for OpenCode/Pi/DeepSeek Harness and via a detached worker for CLI hooks. This is a reference encoding, not provider billing tokens.
+`outfold stats` measures changed outputs using a vendored minimal subset of `gpt-tokenizer` (`cl100k_base`, MIT) — up to 10M chars via a detached worker for CLI hooks and large post-tool outputs (and up to 1M chars synchronously in-process for OpenCode/Pi/DeepSeek Harness). This is a reference encoding, not provider billing tokens.
 
 [MIT](./LICENSE)

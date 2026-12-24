@@ -39,7 +39,9 @@ outfold run -- cargo test             # запуск программы с ар�
 cat build.log | outfold filter        # фильтрация stdin -> stdout
 outfold stats [--json]                # точные cl100k_base замеры, кэш и RTK
 outfold config limits [--json]        # действующие лимиты и источники для CLI и шести хостов
-outfold doctor [--json]               # диагностика runtime, хуков и конфликтов
+outfold doctor [--json] [--export [file]]  # диагностика runtime, хуков, конфликтов и офлайн-экспорт
+outfold diag [file] [--json] [--no-share]  # офлайн-экспорт анонимизированной диагностики (.zip/.json; Android Share)
+outfold logs [on|off|status|clear]         # опциональный локальный журнал решений (выкл. по умолчанию)
 outfold rtk install                   # опционально: установка RTK dev build (SHA-256)
 outfold uninstall --yes               # полное удаление делегатов и runtime
 ```
@@ -102,6 +104,6 @@ outfold uninstall --yes               # полное удаление делег
 
 ## Лицензия
 
-Для точного подсчёта изменённых выводов (до 1 млн символов) включено минимальное подмножество `gpt-tokenizer` (`cl100k_base`, MIT): внутри процесса для OpenCode/Pi/DeepSeek Harness и через фоновый воркер для CLI-хуков. Это справочная токенизация, а не биллинговые токены провайдера.
+Для точного подсчёта изменённых выводов включено минимальное подмножество `gpt-tokenizer` (`cl100k_base`, MIT): до 10 млн символов в фоновом воркере для CLI-хуков и крупных post-tool выводов (и до 1 млн символов синхронно внутри процесса для OpenCode/Pi/DeepSeek Harness). Это справочная токенизация, а не биллинговые токены провайдера.
 
 [MIT](./LICENSE)

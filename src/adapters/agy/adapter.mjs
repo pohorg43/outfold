@@ -49,24 +49,33 @@ try {
       const inner = String(tc.args?.ToolName || tc.args?.toolName || tc.args?.tool_name || '');
       const decision = evaluateToolPolicy({ toolName: tc.name, innerToolName: inner, config: cfg });
       if (decision.allow && tc.name !== 'run_command') {
-        const [{ HOME }, { createEngine }, { formatRecallLabel, recordStatDetached, saveRawOutput }] = await Promise.all([
+        const [{ HOME }, { createEngine }, { formatRecallLabel, recordDebugEvent, recordStatDetached, saveRawOutput }] = await Promise.all([
           import(${JSON.stringify(pathsUrl)}),
           import(${JSON.stringify(engineUrl)}),
           import(${JSON.stringify(storageUrl)})
         ]);
         const engine = createEngine(cfg, { homeDir: HOME, saveRaw: saveRawOutput, formatRecallLabel });
         const label = inner ? \`\${tc.name}:\${inner}\` : String(tc.name || 'mcp');
+        const t0 = performance.now();
         const res = engine.process(input.result, { cmd: label });
-        if (res.changed) {
-          const wsOnly = res.rules.length > 0 && res.rules.every((r) => r === 'trailing-ws' || r === 'col-padding');
-          if (!(wsOnly && res.savedChars < 16)) {
-            recordStatDetached({
-              host: 'agy', mode: cfg.mode, tool: label,
-              rawChars: res.rawChars, outChars: res.outChars, savedChars: res.savedChars,
-              rules: res.rules, cmd: label, rawText: input.result, cleanedText: res.text
-            });
-            out = { overwriteResult: res.text };
-          }
+        const durationMs = performance.now() - t0;
+        const wsOnly = res.changed && res.rules.length > 0 && res.rules.every((r) => r === 'trailing-ws' || r === 'col-padding');
+        const applied = res.changed && !(wsOnly && res.savedChars < 16);
+        recordDebugEvent({
+          host: 'agy', phase: 'post-tool', tool: label, mode: cfg.mode, cmd: label,
+          action: applied ? 'compressed' : 'unchanged',
+          reason: applied ? res.reason : (wsOnly ? 'ws-below-threshold' : res.reason),
+          rawChars: res.rawChars, outChars: applied ? res.outChars : res.rawChars,
+          savedChars: applied ? res.savedChars : 0,
+          rules: applied ? res.rules : [], durationMs, rawCache: res.rawCacheStatus, rawText: input.result
+        }, cfg);
+        if (applied) {
+          recordStatDetached({
+            host: 'agy', mode: cfg.mode, tool: label,
+            rawChars: res.rawChars, outChars: res.outChars, savedChars: res.savedChars,
+            rules: res.rules, cmd: label, rawText: input.result, cleanedText: res.text
+          });
+          out = { overwriteResult: res.text };
         }
       }
     }

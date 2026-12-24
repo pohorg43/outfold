@@ -11,10 +11,12 @@ import { readJsonSafe, removeSharedRuntime, syncSharedRuntime } from '../adapter
 import { checkRuntimeDelivery } from '../adapters/runtime-manifest.mjs';
 import { loadConfig, loadConfigReport, saveGlobalConfig } from '../config/loader.mjs';
 import { resolveRuntimePaths } from '../config/paths.mjs';
+import { DEFAULT_CONFIG } from '../config/schema.mjs';
 import { CATEGORIES, OPT_IN_RULES, countActiveRules } from '../core/registry.mjs';
 import { findRtkBin, getRtkVersion, readRtkSummary, tryRtkRewrite } from '../integrations/rtk.mjs';
 import { installLatestRtkDev } from '../integrations/rtk-installer.mjs';
-import { clearRawCache, getRawCacheStats, readLowSavingsCandidates, readRecentRows, readTotals } from '../storage/index.mjs';
+import { clearDebugLog, clearRawCache, getDebugLogStats, getRawCacheStats, readDebugEvents, readLowSavingsCandidates, readRecentRows, readTotals } from '../storage/index.mjs';
+import { exportDiagnosticsBundle } from './diag-export.mjs';
 import { renderPanel, renderTable, S, termWidth, TuiScreen } from './tui.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -24,6 +26,47 @@ const CHARS_PER_TOKEN_EST = 3.5;
 
 const fmtInt = (n) => Math.round(Number(n) || 0).toLocaleString('en-US');
 const fmtBytes = (b) => (b >= 1048576 ? `${(b / 1048576).toFixed(2)} MB` : b >= 1024 ? `${(b / 1024).toFixed(1)} KB` : `${b} B`);
+
+export function formatRtkProgress(stage) {
+  const s = String(stage || '');
+  if (s === 'fetching') return { message: 'Checking latest RTK release on GitHub…', detail: '' };
+  if (s.startsWith('release:')) {
+    const [, tag = '', asset = ''] = s.split(':');
+    return { message: `Found RTK ${tag || 'release'}`, detail: asset };
+  }
+  if (s === 'downloading') return { message: 'Downloading RTK release archive…', detail: '' };
+  if (s === 'verifying') return { message: 'Verifying SHA-256 checksum…', detail: '' };
+  if (s === 'extracting') return { message: 'Extracting RTK binary…', detail: '' };
+  if (s === 'testing') return { message: 'Smoke-testing binary (rtk --version)…', detail: '' };
+  if (s === 'installing') return { message: 'Installing RTK binary…', detail: '' };
+  return { message: s || 'Working…', detail: '' };
+}
+
+async function pickNumericLimit(tui, headerFn, { prompt, current, defaultVal, min, max, unit = '', presets = [], zeroLabel = '' }) {
+  const fmtVal = (v) => (v === 0 && zeroLabel ? `0 (${zeroLabel})` : `${v}${unit ? ` ${unit}` : ''}`);
+  const choices = presets.map((v) => ({
+    value: `val:${v}`,
+    label: fmtVal(v),
+    hint: [v === defaultVal ? 'default' : '', v === current ? 'current' : ''].filter(Boolean).join(', ')
+  }));
+  choices.push({ value: 'custom', label: 'Custom value…', hint: `${min}..${max}${unit ? ` ${unit}` : ''}` });
+  choices.push({ value: '__back__', label: 'Back' });
+  const initialIndex = Math.max(0, presets.indexOf(current));
+  const picked = await tui.select({ headerFn, prompt: `${prompt} (current: ${fmtVal(current)})`, choices, initialIndex });
+  if (!picked || picked === '__back__') return null;
+  if (picked === 'custom') {
+    return tui.promptNumber({
+      headerFn,
+      prompt,
+      current,
+      min,
+      max,
+      unit,
+      hint: zeroLabel ? `0 = ${zeroLabel}` : `Default: ${fmtVal(defaultVal)}`
+    });
+  }
+  return Number(picked.slice(4));
+}
 
 export function cmdInit({ yes = false, dryRun = false, hostsFilter = [], env = process.env } = {}) {
   const hosts = detectAllHosts(env);
@@ -103,7 +146,8 @@ export function formatStatsLines(report) {
   if (totals.cmds === 0) {
     lines.push(`${S.dim}No commands recorded yet.${S.reset}`);
   } else {
-    lines.push(`${S.dim}Handled:${S.reset} ${fmtInt(totals.cmds)} (${fmtInt(totals.compressedCmds)} compressed)`);
+    const rtkPart = Number(totals.rtkCmds || 0) > 0 ? `, ${fmtInt(totals.rtkCmds)} via RTK` : '';
+    lines.push(`${S.dim}Handled:${S.reset} ${fmtInt(totals.cmds)} (${fmtInt(totals.compressedCmds)} compressed${rtkPart})`);
     lines.push(`${S.dim}Char est (~3.5/t):${S.reset} ~${fmtInt(estRaw)} -> ~${fmtInt(estOut)} tok (${charPct}% net, ${fmtBytes(Math.max(0, totals.rawChars - totals.outChars))})`);
     if (totals.tokenizedRows > 0) {
       const tokPct = totals.rawTokens > 0 ? ((totals.savedTokens / totals.rawTokens) * 100).toFixed(1) : '0.0';
@@ -119,7 +163,8 @@ export function formatStatsLines(report) {
       for (const r of recent) {
         const p = r.rawChars > 0 ? Math.round((r.savedChars / r.rawChars) * 100) : 0;
         const tok = r.tokenStatus === 'exact' ? `-${fmtInt(r.savedTokens)} cl100k` : `~${fmtInt(r.savedChars / CHARS_PER_TOKEN_EST)} est`;
-        lines.push(`  ${S.mint}${tok}${S.reset} (-${p}%) [${(r.rules || []).slice(0, 3).join(',')}] ${S.dim}${r.cmd || r.tool}${S.reset}`);
+        const ruleList = [...(r.usedRtk ? ['rtk+'] : []), ...(r.rules || []).slice(0, 3)].join(',');
+        lines.push(`  ${S.mint}${tok}${S.reset} (-${p}%) [${ruleList}] ${S.dim}${r.cmd || r.tool}${S.reset}`);
       }
     }
     if (lowSavings.length) {
@@ -128,7 +173,9 @@ export function formatStatsLines(report) {
       for (const b of lowSavings) {
         const pct = (((b.raw - b.out) / b.raw) * 100).toFixed(1);
         const remTok = Math.round(b.out / CHARS_PER_TOKEN_EST);
-        lines.push(`  ${b.bucket.padEnd(22)} ${String(b.runs).padStart(3)}x · ~${fmtInt(remTok).padStart(6)} tok left (${S.dim}saved ${pct}%${S.reset})`);
+        const rtkRuns = Number(b.rtkRuns || 0);
+        const rtkTag = rtkRuns > 0 ? (rtkRuns === b.runs ? ' · via rtk' : ` · ${rtkRuns}/${b.runs} via rtk`) : '';
+        lines.push(`  ${b.bucket.padEnd(22)} ${String(b.runs).padStart(3)}x · ~${fmtInt(remTok).padStart(6)} tok left (${S.dim}saved ${pct}%${rtkTag}${S.reset})`);
       }
     }
   }
@@ -186,6 +233,55 @@ export function cmdDoctor(env = process.env) {
 
   const ok = checks.every((c) => c.ok) && hostReports.every((h) => h.ok);
   return { ok, version: VERSION, checks, hosts: hostReports, effectiveLimits: cfg.effectiveLimits };
+}
+
+export function cmdDiagExport({ outFile = '', format = '', maxRows = 500, share = 'auto', env = process.env, cwd = process.cwd() } = {}) {
+  const statsReport = collectStatsReport(env);
+  const doctorReport = cmdDoctor(env);
+  return exportDiagnosticsBundle({ statsReport, doctorReport, outFile, format, maxRows, share, env, cwd });
+}
+
+export function formatDebugLogLines(events, stats, cfg) {
+  const status = cfg?.debugLog?.enabled ? `${S.mintBold}on${S.reset}` : `${S.dim}off${S.reset}`;
+  const lines = [
+    `${S.dim}Detailed decision log:${S.reset} ${status}  ${S.dim}Entries:${S.reset} ${fmtInt(stats?.entries || 0)} (${fmtBytes(stats?.bytes || 0)} / ${cfg?.debugLog?.maxKb || 512} KB)`,
+    `${S.dim}Privacy: local anonymized decisions only (buckets, reasons, timings & shape; no raw output or CLI args).${S.reset}`
+  ];
+  if (!events.length) {
+    lines.push('', `${S.dim}No decision log entries recorded yet.${S.reset}`);
+    return lines;
+  }
+  lines.push('');
+  for (const e of events) {
+    const t = e.ts ? new Date(e.ts).toISOString().slice(11, 19) : '--:--:--';
+    const act = String(e.action || 'unknown').padEnd(11);
+    const actStyled = e.action === 'compressed' ? `${S.mint}${act}${S.reset}` : e.action === 'passthrough' ? `${S.yellow}${act}${S.reset}` : `${S.dim}${act}${S.reset}`;
+    const sizePart = Number.isFinite(e.rawChars)
+      ? ` ${fmtBytes(e.rawChars)}->${fmtBytes(e.outChars ?? e.rawChars)}`
+      : '';
+    const pctPart = Number(e.rawChars) > 0 && Number(e.savedChars) > 0
+      ? ` (-${Math.round((e.savedChars / e.rawChars) * 100)}%)`
+      : '';
+    const msPart = Number.isFinite(e.durationMs) ? ` ${e.durationMs}ms` : '';
+    const rtkPart = e.usedRtk ? ' rtk' : '';
+    const reasonPart = e.reason ? ` [${e.reason}]` : '';
+    lines.push(`  ${S.dim}${t}${S.reset} ${String(e.host || 'cli').padEnd(8)} ${actStyled} ${String(e.bucket || e.tool || '').slice(0, 22).padEnd(22)}${sizePart}${pctPart}${msPart}${rtkPart}${S.dim}${reasonPart}${S.reset}`);
+  }
+  return lines;
+}
+
+export function cmdDebugLog({ action = 'tail', tail = 30, env = process.env } = {}) {
+  const cfg = loadConfig({ env });
+  if (action === 'on' || action === 'off') {
+    cfg.debugLog.enabled = action === 'on';
+    saveGlobalConfig(cfg, { env });
+  } else if (action === 'clear') {
+    const cleared = clearDebugLog(env);
+    return { action, cfg, cleared, stats: getDebugLogStats(env), events: [] };
+  }
+  const stats = getDebugLogStats(env);
+  const events = action === 'tail' ? readDebugEvents(Math.max(1, Math.min(500, Number(tail) || 30)), env) : [];
+  return { action, cfg, stats, events };
 }
 
 export function cmdConfigExport({ patternsOnly = false, outFile = '', env = process.env } = {}) {
@@ -324,9 +420,10 @@ export async function runInteractiveTui(env = process.env) {
           { value: 'agents', label: 'Install / Update agents', hint: 'select hosts & sync shared runtime' },
           { value: 'mode', label: 'Filter mode', hint: `current: ${cfg.mode}` },
           { value: 'categories', label: 'Categories & rules', hint: `${CATEGORIES.length - cfg.categories.disabled.length}/${CATEGORIES.length} enabled` },
-          { value: 'mcp_cache', label: 'MCP policy & Raw cache', hint: `mcp=${cfg.mcpPolicy}, cache=${cfg.rawCache.enabled ? `${cfg.rawCache.maxMb}MB` : 'off'}` },
+          { value: 'mcp_cache', label: 'MCP policy & Raw cache', hint: `mcp=${cfg.mcpPolicy}, cache=${cfg.rawCache.enabled ? `${cfg.rawCache.maxFiles}f/${cfg.rawCache.maxMb}MB/${cfg.rawCache.ttlHours}h` : 'off'}` },
           { value: 'rtk', label: 'RTK integration', hint: report.rtk.bin ? (report.rtk.version || 'installed') : 'install latest dev build' },
           { value: 'stats', label: 'Stats & Doctor', hint: 'cl100k metrics & conflict check' },
+          { value: 'diag', label: 'Diagnostics & Detailed log', hint: `log=${cfg.debugLog?.enabled ? 'on' : 'off'} · anonymized .zip bundle` },
           { value: 'uninstall', label: 'Uninstall', hint: 'remove delegates & runtime' },
           { value: 'quit', label: 'Quit' }
         ]
@@ -346,20 +443,36 @@ export async function runInteractiveTui(env = process.env) {
           }))
         });
         if (picked && picked.length) {
-          const res = cmdInit({ hostsFilter: picked, env });
-          const bodyLines = [
-            `${S.mintBold}✓ Synced runtime:${S.reset} ${res.runtimeDir}`,
-            `${S.mintBold}✓ Connected hosts:${S.reset} ${res.hosts.join(', ')}`,
-            `${S.dim}${res.actions.length} file operations completed.${S.reset}`
-          ];
-          if (!findRtkBin(env) && cfg.integrations?.rtk?.enabled !== false) {
-            try {
-              const rtkRes = await installLatestRtkDev();
-              bodyLines.push(`${S.mintBold}✓ Installed RTK dev:${S.reset} ${rtkRes.tag} -> ${rtkRes.dest}`);
-            } catch (err) {
-              bodyLines.push(`${S.yellow}! RTK skipped:${S.reset} ${err?.message || 'offline'} (install later via RTK menu)`);
+          const bodyLines = await tui.withSpinner({
+            headerFn: renderDashboard,
+            title: 'Installing / Updating',
+            message: 'Syncing shared runtime & host delegates…',
+            task: async (update) => {
+              const res = cmdInit({ hostsFilter: picked, env });
+              const lines = [
+                `${S.mintBold}✓ Synced runtime:${S.reset} ${res.runtimeDir}`,
+                `${S.mintBold}✓ Connected hosts:${S.reset} ${res.hosts.join(', ')}`,
+                `${S.dim}${res.actions.length} file operations completed.${S.reset}`
+              ];
+              if (!findRtkBin(env) && cfg.integrations?.rtk?.enabled !== false) {
+                update('Checking latest RTK release on GitHub…');
+                try {
+                  let lastAsset = '';
+                  const rtkRes = await installLatestRtkDev({
+                    onProgress: (stage) => {
+                      const p = formatRtkProgress(stage);
+                      if (p.detail) lastAsset = p.detail;
+                      update(p.message, p.detail || lastAsset);
+                    }
+                  });
+                  lines.push(`${S.mintBold}✓ Installed RTK dev:${S.reset} ${rtkRes.versionBanner || rtkRes.tag} -> ${rtkRes.dest}`);
+                } catch (err) {
+                  lines.push(`${S.yellow}! RTK skipped:${S.reset} ${err?.message || 'offline'} (install later via RTK menu)`);
+                }
+              }
+              return lines;
             }
-          }
+          });
           await tui.showOutput({
             headerFn: renderDashboard,
             title: 'Installed / Updated',
@@ -406,31 +519,84 @@ export async function runInteractiveTui(env = process.env) {
           saveGlobalConfig(cfg, { env });
         }
       } else if (action === 'mcp_cache') {
-        const sub = await tui.select({
-          headerFn: renderDashboard,
-          prompt: 'MCP & Raw Cache',
-          choices: [
-            { value: 'mcp:safe', label: 'MCP policy: safe', hint: 'filter MCP except file read/edit/patch tools' },
-            { value: 'mcp:opt-in', label: 'MCP policy: opt-in', hint: 'only filter MCP tools listed in tools.allow' },
-            { value: 'mcp:off', label: 'MCP policy: off', hint: 'never filter MCP tools' },
-            { value: 'cache:toggle', label: cfg.rawCache.enabled ? 'Disable raw cache' : 'Enable raw cache', hint: `currently ${cfg.rawCache.enabled ? 'on' : 'off'}` },
-            { value: 'cache:clear', label: 'Clear raw cache now', hint: `${report.cache.files} files · ${fmtBytes(report.cache.bytes)}` },
-            { value: '__back__', label: 'Back' }
-          ]
-        });
-        if (sub?.startsWith('mcp:')) {
-          cfg.mcpPolicy = sub.slice(4);
-          saveGlobalConfig(cfg, { env });
-        } else if (sub === 'cache:toggle') {
-          cfg.rawCache.enabled = !cfg.rawCache.enabled;
-          saveGlobalConfig(cfg, { env });
-        } else if (sub === 'cache:clear') {
-          const res = clearRawCache(cfg.rawCache, env);
-          await tui.showOutput({
+        while (true) {
+          const liveCache = getRawCacheStats(cfg.rawCache, env);
+          const rc = cfg.rawCache;
+          const ttlLabel = rc.ttlHours === 0 ? 'no expiry' : `${rc.ttlHours}h`;
+          const sub = await tui.select({
             headerFn: renderDashboard,
-            title: 'Raw Cache Cleared',
-            bodyLines: [`${S.mintBold}✓ Removed ${res.removed} files (${fmtBytes(res.freedBytes)})${S.reset}`, `${S.dim}${res.dir}${S.reset}`]
+            prompt: 'MCP & Raw Cache',
+            choices: [
+              { value: 'mcp:safe', label: `MCP policy: safe${cfg.mcpPolicy === 'safe' ? ' ✓' : ''}`, hint: 'filter MCP except file read/edit/patch tools' },
+              { value: 'mcp:opt-in', label: `MCP policy: opt-in${cfg.mcpPolicy === 'opt-in' ? ' ✓' : ''}`, hint: 'only filter MCP tools listed in tools.allow' },
+              { value: 'mcp:off', label: `MCP policy: off${cfg.mcpPolicy === 'off' ? ' ✓' : ''}`, hint: 'never filter MCP tools' },
+              { value: 'cache:toggle', label: rc.enabled ? 'Disable raw cache' : 'Enable raw cache', hint: `currently ${rc.enabled ? 'on' : 'off'}` },
+              { value: 'cache:secrets', label: `Skip secrets in raw cache: ${rc.skipSecrets ? 'on' : 'off'}`, hint: 'avoid persisting outputs containing keys/tokens' },
+              { value: 'cache:limits', label: 'Configure raw cache limits', hint: `${rc.maxFiles} files · ${rc.maxMb}MB total · ${rc.singleMaxMb}MB/file · ${ttlLabel}` },
+              { value: 'cache:clear', label: 'Clear raw cache now', hint: `${liveCache.files} files · ${fmtBytes(liveCache.bytes)}` },
+              { value: '__back__', label: 'Back' }
+            ]
           });
+          if (!sub || sub === '__back__') break;
+          if (sub.startsWith('mcp:')) {
+            cfg.mcpPolicy = sub.slice(4);
+            saveGlobalConfig(cfg, { env });
+          } else if (sub === 'cache:toggle') {
+            cfg.rawCache.enabled = !cfg.rawCache.enabled;
+            saveGlobalConfig(cfg, { env });
+          } else if (sub === 'cache:secrets') {
+            cfg.rawCache.skipSecrets = !cfg.rawCache.skipSecrets;
+            saveGlobalConfig(cfg, { env });
+          } else if (sub === 'cache:limits') {
+            while (true) {
+              const effCap = Math.min(cfg.rawCache.maxMb, cfg.rawCache.singleMaxMb);
+              const singleNote = effCap < cfg.rawCache.singleMaxMb ? ` (effective cap ${effCap} MB)` : '';
+              const field = await tui.select({
+                headerFn: renderDashboard,
+                prompt: 'Raw Cache Limits',
+                choices: [
+                  { value: 'maxFiles', label: 'Max cached files', hint: `${cfg.rawCache.maxFiles} (range 1..500)` },
+                  { value: 'maxMb', label: 'Total cache size', hint: `${cfg.rawCache.maxMb} MB (range 1..2048)` },
+                  { value: 'singleMaxMb', label: 'Single file max', hint: `${cfg.rawCache.singleMaxMb} MB${singleNote} (range 1..512)` },
+                  { value: 'ttlHours', label: 'Retention TTL', hint: cfg.rawCache.ttlHours === 0 ? '0 (no expiry, range 0..720h)' : `${cfg.rawCache.ttlHours} h (range 0..720h)` },
+                  { value: 'reset', label: 'Reset cache limits to defaults', hint: `${DEFAULT_CONFIG.rawCache.maxFiles} files · ${DEFAULT_CONFIG.rawCache.maxMb}MB · ${DEFAULT_CONFIG.rawCache.singleMaxMb}MB/file · ${DEFAULT_CONFIG.rawCache.ttlHours}h` },
+                  { value: '__back__', label: 'Back' }
+                ]
+              });
+              if (!field || field === '__back__') break;
+              if (field === 'reset') {
+                cfg.rawCache.maxFiles = DEFAULT_CONFIG.rawCache.maxFiles;
+                cfg.rawCache.maxMb = DEFAULT_CONFIG.rawCache.maxMb;
+                cfg.rawCache.singleMaxMb = DEFAULT_CONFIG.rawCache.singleMaxMb;
+                cfg.rawCache.ttlHours = DEFAULT_CONFIG.rawCache.ttlHours;
+                saveGlobalConfig(cfg, { env });
+                continue;
+              }
+              const specs = {
+                maxFiles: { prompt: 'Max cached files', current: cfg.rawCache.maxFiles, defaultVal: DEFAULT_CONFIG.rawCache.maxFiles, min: 1, max: 500, unit: 'files', presets: [10, 30, 50, 100, 250] },
+                maxMb: { prompt: 'Total cache size', current: cfg.rawCache.maxMb, defaultVal: DEFAULT_CONFIG.rawCache.maxMb, min: 1, max: 2048, unit: 'MB', presets: [10, 25, 50, 100, 250, 500] },
+                singleMaxMb: { prompt: 'Single file max', current: cfg.rawCache.singleMaxMb, defaultVal: DEFAULT_CONFIG.rawCache.singleMaxMb, min: 1, max: 512, unit: 'MB', presets: [5, 10, 25, 50, 100] },
+                ttlHours: { prompt: 'Retention TTL', current: cfg.rawCache.ttlHours, defaultVal: DEFAULT_CONFIG.rawCache.ttlHours, min: 0, max: 720, unit: 'h', presets: [0, 6, 24, 72, 168], zeroLabel: 'no expiry' }
+              };
+              const nextVal = await pickNumericLimit(tui, renderDashboard, specs[field]);
+              if (nextVal !== null) {
+                cfg.rawCache[field] = nextVal;
+                saveGlobalConfig(cfg, { env });
+              }
+            }
+          } else if (sub === 'cache:clear') {
+            const res = await tui.withSpinner({
+              headerFn: renderDashboard,
+              title: 'Clearing Raw Cache',
+              message: 'Removing cached raw outputs…',
+              task: () => clearRawCache(cfg.rawCache, env)
+            });
+            await tui.showOutput({
+              headerFn: renderDashboard,
+              title: 'Raw Cache Cleared',
+              bodyLines: [`${S.mintBold}✓ Removed ${res.removed} files (${fmtBytes(res.freedBytes)})${S.reset}`, `${S.dim}${res.dir}${S.reset}`]
+            });
+          }
         }
       } else if (action === 'rtk') {
         const sub = await tui.select({
@@ -447,25 +613,111 @@ export async function runInteractiveTui(env = process.env) {
           cfg.integrations.rtk.rewrite = cfg.integrations.rtk.enabled;
           saveGlobalConfig(cfg, { env });
         } else if (sub === 'install') {
-          const lines = [];
-          try {
-            const res = await installLatestRtkDev({ existingBin: report.rtk.bin || null });
-            lines.push(`${S.mintBold}✓ Installed ${res.version || res.tag}${S.reset}`, `${S.dim}${res.targetPath} (sha256=${res.sha256Verified})${S.reset}`);
-          } catch (e) {
-            lines.push(`${S.red}! RTK install failed:${S.reset} ${e.message}`);
-          }
+          const lines = await tui.withSpinner({
+            headerFn: renderDashboard,
+            title: 'RTK Installer',
+            message: 'Checking latest RTK release on GitHub…',
+            task: async (update) => {
+              let lastAsset = '';
+              try {
+                const res = await installLatestRtkDev({
+                  existingBin: report.rtk.bin || null,
+                  onProgress: (stage) => {
+                    const p = formatRtkProgress(stage);
+                    if (p.detail) lastAsset = p.detail;
+                    update(p.message, p.detail || lastAsset);
+                  }
+                });
+                return [
+                  `${S.mintBold}✓ Installed ${res.versionBanner || res.tag}${S.reset}`,
+                  `${S.dim}${res.dest} (sha256=${res.sha256Verified})${S.reset}`
+                ];
+              } catch (e) {
+                return [`${S.red}! RTK install failed:${S.reset} ${e.message}`];
+              }
+            }
+          });
           await tui.showOutput({ headerFn: renderDashboard, title: 'RTK Installer', bodyLines: lines });
         }
       } else if (action === 'stats') {
-        const doc = cmdDoctor(env);
+        const { freshReport, doc } = await tui.withSpinner({
+          headerFn: renderDashboard,
+          title: 'Stats & Doctor',
+          message: 'Collecting statistics & running doctor checks…',
+          task: () => ({ freshReport: collectStatsReport(env), doc: cmdDoctor(env) })
+        });
         const body = [
-          ...formatStatsLines(report),
+          ...formatStatsLines(freshReport),
           '',
           `${S.white}Doctor:${S.reset} ${doc.ok ? `${S.mintBold}✓ All checks passed${S.reset}` : `${S.yellow}! Issues detected${S.reset}`}`,
           ...doc.checks.flatMap((c) => `  ${c.ok ? `${S.mint}✓${S.reset}` : `${S.red}!${S.reset}`} ${c.name.padEnd(8)} ${S.dim}${c.detail}${S.reset}`.split('\n')),
           ...doc.hosts.filter((h) => h.issues.length).flatMap((h) => h.issues.map((i) => `  ${S.yellow}!${S.reset} ${h.id}: ${i}`))
         ];
         await tui.showOutput({ headerFn: renderDashboard, title: 'Stats & Doctor', bodyLines: body });
+      } else if (action === 'diag') {
+        while (true) {
+          const dbgStats = getDebugLogStats(env);
+          const dbgOn = Boolean(cfg.debugLog?.enabled);
+          const sub = await tui.select({
+            headerFn: renderDashboard,
+            prompt: 'Diagnostics & Detailed Decision Log',
+            choices: [
+              { value: 'log:toggle', label: `Detailed decision log: ${dbgOn ? 'on' : 'off'}`, hint: 'local anonymized decisions only (no raw output or CLI args)' },
+              { value: 'log:view', label: 'View recent decision log', hint: `${fmtInt(dbgStats.entries)} entries (${fmtBytes(dbgStats.bytes)})` },
+              { value: 'diag:export', label: 'Export diagnostics bundle (.zip)', hint: '100% offline anonymized archive' },
+              { value: 'log:clear', label: 'Clear detailed log', hint: dbgStats.entries ? `${fmtInt(dbgStats.entries)} entries · ${fmtBytes(dbgStats.bytes)}` : 'empty' },
+              { value: '__back__', label: 'Back' }
+            ]
+          });
+          if (!sub || sub === '__back__') break;
+          if (sub === 'log:toggle') {
+            cfg.debugLog.enabled = !cfg.debugLog.enabled;
+            saveGlobalConfig(cfg, { env });
+          } else if (sub === 'log:view') {
+            const events = readDebugEvents(18, env);
+            await tui.showOutput({
+              headerFn: renderDashboard,
+              title: 'Detailed Decision Log (recent)',
+              bodyLines: formatDebugLogLines(events, dbgStats, cfg)
+            });
+          } else if (sub === 'log:clear') {
+            const cleared = await tui.withSpinner({
+              headerFn: renderDashboard,
+              title: 'Clearing Detailed Log',
+              message: 'Removing local decision log…',
+              task: () => clearDebugLog(env)
+            });
+            await tui.showOutput({
+              headerFn: renderDashboard,
+              title: 'Detailed Log Cleared',
+              bodyLines: [
+                cleared.removed
+                  ? `${S.mintBold}✓ Removed decision log (${fmtBytes(cleared.freedBytes)})${S.reset}`
+                  : `${S.dim}Decision log was already empty.${S.reset}`
+              ]
+            });
+          } else if (sub === 'diag:export') {
+            const res = await tui.withSpinner({
+              headerFn: renderDashboard,
+              title: 'Exporting Diagnostics',
+              message: 'Collecting & compressing offline diagnostics bundle…',
+              task: () => cmdDiagExport({ env })
+            });
+            const body = [
+              `${S.mintBold}✓ Saved offline diagnostics bundle:${S.reset}`,
+              `  ${res.outFile}`,
+              `  ${S.dim}Size:${S.reset} ${fmtBytes(res.bytes)}  ${S.dim}Format:${S.reset} ${res.format}  ${S.dim}Stats:${S.reset} ${fmtInt(res.rows)}  ${S.dim}Log:${S.reset} ${fmtInt(res.debugEvents || 0)}`,
+              '',
+              `${S.dim}Privacy: 100% offline, anonymized (no raw outputs, secrets, usernames, or CLI args).${S.reset}`
+            ];
+            if (res.share?.attempted || res.share?.message) {
+              body.push(res.share.shared
+                ? `${S.mintBold}✓ ${res.share.message}${S.reset}`
+                : `${S.yellow}! Share:${S.reset} ${res.share.message}`);
+            }
+            await tui.showOutput({ headerFn: renderDashboard, title: 'Diagnostics Export', bodyLines: body });
+          }
+        }
       } else if (action === 'uninstall') {
         const confirm = await tui.select({
           headerFn: renderDashboard,
@@ -476,7 +728,12 @@ export async function runInteractiveTui(env = process.env) {
           ]
         });
         if (confirm === 'yes') {
-          const res = cmdUninstall({ env });
+          const res = await tui.withSpinner({
+            headerFn: renderDashboard,
+            title: 'Uninstalling',
+            message: 'Removing host delegates & shared runtime…',
+            task: () => cmdUninstall({ env })
+          });
           await tui.showOutput({
             headerFn: renderDashboard,
             title: 'Uninstalled',

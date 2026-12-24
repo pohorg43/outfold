@@ -19,7 +19,7 @@ import { findExecutable } from '../adapters/runtime.mjs';
 import { createEngine, isBinaryBuffer } from './engine.mjs';
 import { classifyShellCommand, isStreamingCommand } from '../policy/shell-policy.mjs';
 import { findRtkBin, tryRtkRewrite } from '../integrations/rtk.mjs';
-import { formatRecallLabel, hashLine, loadRecentFingerprints, makeRecentNamespace, recordStatDetached, saveRawOutput, saveRecentFingerprints } from '../storage/index.mjs';
+import { formatRecallLabel, hashLine, loadRecentFingerprints, makeRecentNamespace, recordDebugEvent, recordStatDetached, saveRawOutput, saveRecentFingerprints } from '../storage/index.mjs';
 
 const BIN_SCRIPT = fileURLToPath(new URL('../../bin/outfold.mjs', import.meta.url));
 
@@ -27,18 +27,28 @@ export { formatWrappedInvocation };
 
 export function buildWrappedCommand(cmd, { host = 'cli', env = process.env, config = null, outerShell = '' } = {}) {
   const cfg = config || loadConfig({ host, env });
-  if (cfg.mode === 'off') return { rewritten: null, mode: 'off', method: 'off' };
+  const logWrap = (action, reason, extra = {}) =>
+    recordDebugEvent({ host, phase: 'pre-tool', tool: 'shell', mode: cfg.mode, cmd, action, reason, ...extra }, cfg, env);
+  if (cfg.mode === 'off') {
+    logWrap('passthrough', 'mode-off');
+    return { rewritten: null, mode: 'off', method: 'off' };
+  }
 
   const cls = classifyShellCommand(cmd);
-  if (!cls.wrap) return { rewritten: null, mode: 'passthrough', method: cls.reason };
+  if (!cls.wrap) {
+    logWrap('passthrough', cls.reason);
+    return { rewritten: null, mode: 'passthrough', method: cls.reason };
+  }
   const windowsShell = cfg.windowsShell || 'auto';
   if (!canWrapShell(cmd, { outerShell, windowsShell, env })) {
+    logWrap('passthrough', 'unsupported-shell');
     return { rewritten: null, mode: 'passthrough', method: 'unsupported-shell' };
   }
 
   // Decline unrepresentable paths before asking RTK or writing a job.
   let jobsDir;
   try { jobsDir = scratchDir(env); } catch {
+    logWrap('passthrough', 'unavailable-job-directory');
     return { rewritten: null, mode: 'passthrough', method: 'unavailable-job-directory' };
   }
   const jobFile = path.join(jobsDir, `j-${process.pid}-${crypto.randomUUID()}.json`);
@@ -46,7 +56,10 @@ export function buildWrappedCommand(cmd, { host = 'cli', env = process.env, conf
     nodeBin: process.execPath, binScript: BIN_SCRIPT, jobFile, outerShell,
     nodeOnPath: IS_WIN && Boolean(findExecutable(['node'], [], env))
   });
-  if (!rewritten) return { rewritten: null, mode: 'passthrough', method: 'unsupported-path' };
+  if (!rewritten) {
+    logWrap('passthrough', 'unsupported-path');
+    return { rewritten: null, mode: 'passthrough', method: 'unsupported-path' };
+  }
 
   // Optional RTK rewrite + outfold cascade
   let effectiveCmd = cmd;
@@ -60,13 +73,14 @@ export function buildWrappedCommand(cmd, { host = 'cli', env = process.env, conf
     }
   }
 
-  const job = { cmd: effectiveCmd, originalCmd: cmd, host, windowsShell };
+  const job = { cmd: effectiveCmd, originalCmd: cmd, host, windowsShell, ...(usedRtk ? { usedRtk: true } : {}) };
   if (outerShell) {
     if (!IS_WIN) job.posixShell = outerShell;
     else if (windowsShell === 'auto') job.windowsShell = outerShell;
   }
   fs.writeFileSync(jobFile, JSON.stringify(job), { mode: 0o600, flag: 'wx' });
 
+  logWrap(usedRtk ? 'rtk+outfold' : 'wrapped', usedRtk ? 'rtk-rewrite' : 'wrapped', { usedRtk });
   return {
     rewritten,
     mode: usedRtk ? 'rtk+outfold' : 'outfold',
@@ -101,7 +115,7 @@ function needsLiveStdio(command) {
 }
 
 export async function execFilteredCommand(command, {
-  host = 'cli', originalCmd = '', windowsShell, posixShell, env = process.env
+  host = 'cli', originalCmd = '', windowsShell, posixShell, usedRtk = false, env = process.env
 } = {}) {
   const cfg = loadConfig({ host, env });
   const spec = commandSpec(command, { host, env, windowsShell, posixShell, config: cfg });
@@ -120,7 +134,11 @@ export async function execFilteredCommand(command, {
     process.stderr.write(`outfold runner error: ${err.message}\n`);
     return 1;
   }
-  if (live) return status;
+  const cmd = originalCmd || (Array.isArray(command) ? command.join(' ') : command);
+  if (live) {
+    recordDebugEvent({ host, phase: 'exec', tool: 'shell', mode: cfg.mode, cmd, action: 'passthrough', reason: 'live-stream', usedRtk: Boolean(usedRtk), exitCode: status }, cfg, env);
+    return status;
+  }
   let rawBuf;
   try {
     rawBuf = capture.readOutput();
@@ -132,12 +150,16 @@ export async function execFilteredCommand(command, {
     capture.cleanup();
   }
   if (cfg.mode === 'off' || isBinaryBuffer(rawBuf)) {
+    recordDebugEvent({
+      host, phase: 'exec', tool: 'shell', mode: cfg.mode, cmd,
+      action: 'passthrough', reason: cfg.mode === 'off' ? 'mode-off' : 'binary',
+      usedRtk: Boolean(usedRtk), rawChars: rawBuf.length, outChars: rawBuf.length, savedChars: 0, exitCode: status
+    }, cfg, env);
     await writeOutput(rawBuf);
     return status;
   }
 
   // For rule selection and metrics only; never feed this string to a shell.
-  const cmd = originalCmd || (Array.isArray(command) ? command.join(' ') : command);
   const rawText = rawBuf.toString('utf8');
   const recentNs = makeRecentNamespace({
     host,
@@ -152,8 +174,18 @@ export async function execFilteredCommand(command, {
     loadRecentFingerprints: (ns) => loadRecentFingerprints(ns, env),
     saveRecentFingerprints: (ns, hashes) => saveRecentFingerprints(ns, hashes, env)
   });
+  const t0 = performance.now();
   const res = engine.process(rawText, { cmd, tool: 'shell', recentNs });
+  const durationMs = performance.now() - t0;
   await writeOutput(res.text);
+
+  recordDebugEvent({
+    host, phase: 'exec', tool: 'shell', mode: cfg.mode, cmd,
+    action: res.changed ? 'compressed' : 'unchanged',
+    reason: res.reason, usedRtk: Boolean(usedRtk),
+    rawChars: res.rawChars, outChars: res.outChars, savedChars: res.savedChars,
+    rules: res.rules, durationMs, rawCache: res.rawCacheStatus, exitCode: status, rawText
+  }, cfg, env);
 
   recordStatDetached(
     {
@@ -164,6 +196,7 @@ export async function execFilteredCommand(command, {
       outChars: res.outChars,
       savedChars: res.savedChars,
       rules: res.rules,
+      usedRtk: Boolean(usedRtk),
       cmd,
       rawText,
       cleanedText: res.text
@@ -192,6 +225,7 @@ export async function execJobFile(jobFile, env = process.env) {
     originalCmd: job.originalCmd || job.cmd || '',
     windowsShell: job.windowsShell,
     posixShell: job.posixShell,
+    usedRtk: Boolean(job.usedRtk),
     env
   });
 }
@@ -212,8 +246,16 @@ export async function filterStdin({ host = 'cli', mode = '', cmd = '', env = pro
     saveRaw: (text, rc) => saveRawOutput(text, rc, env),
     formatRecallLabel
   });
+  const t0 = performance.now();
   const res = engine.process(rawText, { cmd });
+  const durationMs = performance.now() - t0;
   await writeOutput(res.text);
+  recordDebugEvent({
+    host, phase: 'exec', tool: 'stdin', mode: cfg.mode, cmd,
+    action: res.changed ? 'compressed' : 'unchanged',
+    reason: res.reason, rawChars: res.rawChars, outChars: res.outChars, savedChars: res.savedChars,
+    rules: res.rules, durationMs, rawCache: res.rawCacheStatus, rawText
+  }, cfg, env);
   recordStatDetached(
     {
       host,

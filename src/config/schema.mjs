@@ -37,6 +37,10 @@ export const DEFAULT_CONFIG = Object.freeze({
     ttlHours: 24,
     dir: ''
   },
+  debugLog: {
+    enabled: false,
+    maxKb: 512
+  },
   integrations: {
     rtk: { enabled: true, rewrite: true }
   },
@@ -137,6 +141,10 @@ export function normalizeConfig(raw = {}, hostId = '') {
       singleMaxMb: clampInt(merged.rawCache?.singleMaxMb, DEFAULT_CONFIG.rawCache.singleMaxMb, 1, 512),
       ttlHours: clampInt(merged.rawCache?.ttlHours, DEFAULT_CONFIG.rawCache.ttlHours, 0, 720),
       dir: typeof merged.rawCache?.dir === 'string' ? merged.rawCache.dir.trim() : ''
+    },
+    debugLog: {
+      enabled: merged.debugLog?.enabled === true,
+      maxKb: clampInt(merged.debugLog?.maxKb, DEFAULT_CONFIG.debugLog.maxKb, 64, 4096)
     },
     integrations: {
       rtk: {

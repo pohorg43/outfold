@@ -5,7 +5,8 @@ import { resolveHome } from '../config/paths.mjs';
 import { createEngine } from '../core/engine.mjs';
 import { detectAlreadyFiltered } from '../policy/foreign-filters.mjs';
 import { evaluateToolPolicy } from '../policy/tool-policy.mjs';
-import { formatRecallLabel, recordStat, saveRawOutput } from '../storage/index.mjs';
+import { MAX_SYNC_TOKENIZER_CHARS } from '../metrics/tokenizer.mjs';
+import { formatRecallLabel, recordDebugEvent, recordStat, recordStatDetached, saveRawOutput } from '../storage/index.mjs';
 
 const marked = text => detectAlreadyFiltered(text) || /^  \.\.\. \(×\d+ more identical lines\)$/m.test(text);
 
@@ -31,13 +32,34 @@ export function filterText(host, tool, args, rawText, cmd, preserveJson = false)
   const cfg = loadConfig({ host });
   const toolName = String(tool || '');
   const innerToolName = String(args?.ToolName ?? args?.toolName ?? args?.tool_name ?? '');
-  if (cfg.mode === 'off' || !evaluateToolPolicy({ toolName, innerToolName, config: cfg }).allow) return null;
+  if (cfg.mode === 'off') return null;
+  const policy = evaluateToolPolicy({ toolName, innerToolName, config: cfg });
+  if (!policy.allow) {
+    recordDebugEvent({
+      host, phase: 'post-tool', tool: toolName || 'unknown', mode: cfg.mode, cmd,
+      action: 'passthrough', reason: policy.reason || 'policy-denied', rawChars: rawText.length, outChars: rawText.length, savedChars: 0
+    }, cfg);
+    return null;
+  }
   const engine = createEngine(cfg, { homeDir: resolveHome(process.env), saveRaw: saveRawOutput, formatRecallLabel });
+  const t0 = performance.now();
   const res = engine.process(rawText, { cmd, preserveJson });
-  recordStat({
+  const durationMs = performance.now() - t0;
+  recordDebugEvent({
+    host, phase: 'post-tool', tool: toolName || 'unknown', mode: cfg.mode, cmd,
+    action: res.changed ? 'compressed' : 'unchanged', reason: res.reason,
+    rawChars: res.rawChars, outChars: res.outChars, savedChars: res.savedChars,
+    rules: res.rules, durationMs, rawCache: res.rawCacheStatus, rawText
+  }, cfg);
+  const stat = {
     host, mode: cfg.mode, tool: toolName || 'unknown',
     rawChars: res.rawChars, outChars: res.outChars, savedChars: res.savedChars,
     rules: res.rules, cmd, rawText, cleanedText: res.text
-  });
+  };
+  if (rawText !== res.text && Math.max(rawText.length, res.text.length) > MAX_SYNC_TOKENIZER_CHARS) {
+    recordStatDetached(stat);
+  } else {
+    recordStat(stat);
+  }
   return res.changed ? res.text : null;
 }
