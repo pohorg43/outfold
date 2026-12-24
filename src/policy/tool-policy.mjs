@@ -24,7 +24,7 @@ export function matchesGlob(value, pattern) {
   const p = normalizeToolName(pattern).replace(/[.:]/g, '_');
   if (!v || !p) return false;
   if (!p.includes('*')) return v === p;
-  const re = new RegExp('^' + p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$');
+  const re = new RegExp('^' + p.split('*').map((s) => RegExp.escape(s)).join('.*') + '$');
   return re.test(v);
 }
 

@@ -1,24 +1,21 @@
 /**
- * Privacy-preserving, fail-open, bounded baseline template store (`state/baselines.json`).
+ * Privacy-preserving, fail-open, bounded baseline template store in `state/outfold.db` (`node:sqlite`).
  *
  * Stores ONLY 64-bit template hashes and numeric counters per `(projectHash, commandBucket)`.
  * Zero raw text, zero filenames, zero CLI arguments, zero secrets.
  */
 
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
-import { resolveRuntimePaths } from '../config/paths.mjs';
 import { splitTopLevelSegments, stripLeadingEnv } from '../policy/shell-policy.mjs';
+import { runTx, withStateDb } from './db.mjs';
 import { describeCommandBucket } from './stats-store.mjs';
 
 export const BASELINE_MIN_OK_RUNS = 2;
 export const BASELINE_MAX_BUCKETS = 32;
 export const BASELINE_MAX_TEMPLATES = 320;
-export const BASELINE_MAX_FILE_BYTES = 131_072;
 export const BASELINE_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
 
-// Commands whose output is inherently high-entropy across runs (every run touches different content).
 const INHERENT_HIGH_ENTROPY_BUCKETS = new Set([
   'git diff', 'git log', 'git show', 'diff',
   'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack',
@@ -37,9 +34,6 @@ function refineBaselineBucket(cmd, tool = 'shell') {
   const raw = String(cmd || '').trim();
   if (!raw) return base;
 
-  // Separate distinct sub-targets safely (e.g. `npm run build` vs `npm run test`,
-  // `npx vitest` vs `npx tsc`, `python -m pytest` vs `python -m mypy`, `gradlew test` vs `gradlew assemble`)
-  // without ever including file paths, URLs, or flag values.
   const segs = splitTopLevelSegments(raw);
   for (const seg of segs) {
     const clean = stripLeadingEnv(seg).replace(/^rtk(?:\.exe)?\s+(?:bypass\s+)?/i, '').trim();
@@ -83,60 +77,10 @@ export function isInherentHighEntropyBucket(key) {
   const idx = key.indexOf(':');
   const bucket = idx >= 0 ? key.slice(idx + 1) : key;
   if (INHERENT_HIGH_ENTROPY_BUCKETS.has(bucket)) return true;
-  // Check compound buckets like `push-location + git diff`
   for (const part of bucket.split(' + ')) {
     if (INHERENT_HIGH_ENTROPY_BUCKETS.has(part.trim())) return true;
   }
   return false;
-}
-
-function resolveBaselineFile(env = process.env) {
-  return path.join(resolveRuntimePaths(env).stateDir, 'baselines.json');
-}
-
-function readStoreSafe(file) {
-  try {
-    if (!fs.existsSync(file)) return { schemaVersion: 1, buckets: {} };
-    const st = fs.statSync(file);
-    if (!st.isFile() || st.size > BASELINE_MAX_FILE_BYTES * 2) return { schemaVersion: 1, buckets: {} };
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (!parsed || typeof parsed !== 'object' || typeof parsed.buckets !== 'object' || Array.isArray(parsed.buckets)) {
-      return { schemaVersion: 1, buckets: {} };
-    }
-    return { schemaVersion: 1, buckets: parsed.buckets };
-  } catch {
-    return { schemaVersion: 1, buckets: {} };
-  }
-}
-
-function renameWithRetry(from, to) {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      fs.renameSync(from, to);
-      return;
-    } catch (err) {
-      if (attempt >= 2 || !['EBUSY', 'EPERM', 'EACCES'].includes(err.code)) throw err;
-    }
-  }
-}
-
-function writeStoreSafe(file, store) {
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    const payload = JSON.stringify(store);
-    if (Buffer.byteLength(payload, 'utf8') > BASELINE_MAX_FILE_BYTES) return false;
-    const tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    try {
-      fs.writeFileSync(tmp, payload, { mode: 0o600, flag: 'wx' });
-      renameWithRetry(tmp, file);
-    } catch {
-      try { fs.unlinkSync(tmp); } catch {}
-      fs.writeFileSync(file, payload, { mode: 0o600 });
-    }
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export function loadBaseline(key, env = process.env, now = Date.now()) {
@@ -145,110 +89,109 @@ export function loadBaseline(key, env = process.env, now = Date.now()) {
     return { ...empty, highEntropy: true };
   }
   try {
-    const store = readStoreSafe(resolveBaselineFile(env));
-    const entry = store.buckets[key];
-    if (!entry || typeof entry !== 'object') return empty;
-    if (!Number.isFinite(entry.lastTs) || now - entry.lastTs > BASELINE_TTL_MS) return empty;
-    const okRuns = Number(entry.okRuns || 0);
-    const highEntropy = Boolean(entry.highEntropy);
-    const knownCounts = new Map();
-    if (entry.templates && typeof entry.templates === 'object') {
-      for (const [h, c] of Object.entries(entry.templates)) {
-        if (/^[0-9a-f]{16}$/.test(h) && Number.isFinite(c) && c > 0) {
-          knownCounts.set(h, Number(c));
+    return withStateDb(env, (db) => {
+      const entry = db.prepare('SELECT ok_runs, high_entropy, last_ts, templates_json FROM baselines WHERE key = ?').get(key);
+      if (!entry) return empty;
+      if (!Number.isFinite(entry.last_ts) || now - Number(entry.last_ts) > BASELINE_TTL_MS) return empty;
+      const okRuns = Number(entry.ok_runs || 0);
+      const highEntropy = Boolean(entry.high_entropy);
+      const knownCounts = new Map();
+      let parsed = {};
+      try { parsed = JSON.parse(entry.templates_json || '{}'); } catch {}
+      if (parsed && typeof parsed === 'object') {
+        for (const [h, c] of Object.entries(parsed)) {
+          if (/^[0-9a-f]{16}$/.test(h) && Number.isFinite(c) && c > 0) {
+            knownCounts.set(h, Number(c));
+          }
         }
       }
-    }
-    return {
-      active: !highEntropy && okRuns >= BASELINE_MIN_OK_RUNS && knownCounts.size >= 1,
-      okRuns,
-      highEntropy,
-      knownCounts
-    };
+      return {
+        active: !highEntropy && okRuns >= BASELINE_MIN_OK_RUNS && knownCounts.size >= 1,
+        okRuns,
+        highEntropy,
+        knownCounts
+      };
+    }, { create: false, fallback: empty });
   } catch {
     return empty;
   }
 }
 
-/**
- * Updates the baseline template dictionary after a successful (`exitCode === 0`) run.
- * Automatically detects and disables high-entropy commands whose templates never stabilize.
- */
 export function updateBaseline(key, uniqueHashes, { exitCode = 0, env = process.env, now = Date.now() } = {}) {
   if (!key || exitCode !== 0 || isInherentHighEntropyBucket(key)) return false;
   if (!Array.isArray(uniqueHashes) || uniqueHashes.length < 1) return false;
 
   try {
-    const file = resolveBaselineFile(env);
-    const store = readStoreSafe(file);
+    return withStateDb(env, (db) => runTx(db, () => {
+      db.prepare('DELETE FROM baselines WHERE last_ts < ?').run(now - BASELINE_TTL_MS);
 
-    // Prune expired buckets
-    for (const [k, v] of Object.entries(store.buckets)) {
-      if (!v || !Number.isFinite(v.lastTs) || now - v.lastTs > BASELINE_TTL_MS) {
-        delete store.buckets[k];
+      const prev = db.prepare('SELECT ok_runs, high_entropy, templates_json FROM baselines WHERE key = ?').get(key);
+      if (prev?.high_entropy) {
+        db.prepare('UPDATE baselines SET last_ts = ? WHERE key = ?').run(now, key);
+        return false;
       }
-    }
 
-    const prev = store.buckets[key] || { okRuns: 0, highEntropy: false, lastTs: now, templates: {} };
-    if (prev.highEntropy) {
-      prev.lastTs = now;
-      store.buckets[key] = prev;
-      writeStoreSafe(file, store);
-      return false;
-    }
-
-    const templates = prev.templates && typeof prev.templates === 'object' ? { ...prev.templates } : {};
-    const prevSize = Object.keys(templates).length;
-    let newCount = 0;
-
-    for (const h of uniqueHashes) {
-      if (!/^[0-9a-f]{16}$/.test(h)) continue;
-      if (templates[h]) templates[h] = Math.min(999, Number(templates[h]) + 1);
-      else {
-        templates[h] = 1;
-        newCount++;
+      let templates = {};
+      if (prev?.templates_json) {
+        try {
+          const parsed = JSON.parse(prev.templates_json);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) templates = { ...parsed };
+        } catch {}
       }
-    }
 
-    const nextOkRuns = Number(prev.okRuns || 0) + 1;
-    const totalSize = Object.keys(templates).length;
-    const newRatio = uniqueHashes.length > 0 ? newCount / uniqueHashes.length : 0;
+      const prevSize = Object.keys(templates).length;
+      let newCount = 0;
+      for (const h of uniqueHashes) {
+        if (!/^[0-9a-f]{16}$/.test(h)) continue;
+        if (templates[h]) templates[h] = Math.min(999, Number(templates[h]) + 1);
+        else {
+          templates[h] = 1;
+          newCount++;
+        }
+      }
 
-    // Auto-disable if templates do not stabilize after >=2 successful runs
-    let highEntropy = false;
-    if (totalSize > BASELINE_MAX_TEMPLATES && nextOkRuns <= 4) {
-      highEntropy = true;
-    } else if (nextOkRuns >= 3 && prevSize >= 25 && newRatio > 0.55) {
-      highEntropy = true;
-    }
+      const nextOkRuns = Number(prev?.ok_runs || 0) + 1;
+      const totalSize = Object.keys(templates).length;
+      const newRatio = uniqueHashes.length > 0 ? newCount / uniqueHashes.length : 0;
 
-    // Enforce per-bucket cap via frequency-weighted LRU pruning
-    if (!highEntropy && totalSize > BASELINE_MAX_TEMPLATES) {
-      const kept = Object.entries(templates)
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, BASELINE_MAX_TEMPLATES);
-      const pruned = {};
-      for (const [h, c] of kept) pruned[h] = c;
-      store.buckets[key] = { okRuns: nextOkRuns, highEntropy: false, lastTs: now, templates: pruned };
-    } else {
-      store.buckets[key] = {
-        okRuns: nextOkRuns,
-        highEntropy,
-        lastTs: now,
-        templates: highEntropy ? {} : templates
-      };
-    }
+      let highEntropy = false;
+      if (totalSize > BASELINE_MAX_TEMPLATES && nextOkRuns <= 4) {
+        highEntropy = true;
+      } else if (nextOkRuns >= 3 && prevSize >= 25 && newRatio > 0.55) {
+        highEntropy = true;
+      }
 
-    // Enforce global bucket cap (LRU)
-    const keys = Object.keys(store.buckets);
-    if (keys.length > BASELINE_MAX_BUCKETS) {
-      keys
-        .sort((a, b) => (store.buckets[a]?.lastTs || 0) - (store.buckets[b]?.lastTs || 0))
-        .slice(0, keys.length - BASELINE_MAX_BUCKETS)
-        .forEach((k) => delete store.buckets[k]);
-    }
+      let finalTemplates = {};
+      if (!highEntropy) {
+        if (totalSize > BASELINE_MAX_TEMPLATES) {
+          for (const [h, c] of Object.entries(templates).sort((a, b) => b[1] - a[1]).slice(0, BASELINE_MAX_TEMPLATES)) {
+            finalTemplates[h] = c;
+          }
+        } else {
+          finalTemplates = templates;
+        }
+      }
 
-    return writeStoreSafe(file, store);
+      db.prepare(`
+        INSERT INTO baselines (key, ok_runs, high_entropy, last_ts, templates_json)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET
+          ok_runs = excluded.ok_runs,
+          high_entropy = excluded.high_entropy,
+          last_ts = excluded.last_ts,
+          templates_json = excluded.templates_json
+      `).run(key, nextOkRuns, highEntropy ? 1 : 0, now, JSON.stringify(finalTemplates));
+
+      const bucketCount = db.prepare('SELECT COUNT(*) AS n FROM baselines').get()?.n || 0;
+      if (bucketCount > BASELINE_MAX_BUCKETS) {
+        db.prepare(`
+          DELETE FROM baselines WHERE key IN (
+            SELECT key FROM baselines ORDER BY last_ts ASC LIMIT ?
+          )
+        `).run(bucketCount - BASELINE_MAX_BUCKETS);
+      }
+      return true;
+    }));
   } catch {
     return false;
   }

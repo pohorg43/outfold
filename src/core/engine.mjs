@@ -133,7 +133,10 @@ export function createEngine(config = {}, deps = {}) {
       }
       rawPath = rawInfo.path || '';
       if (!rawPath) return (rawInfo.skippedReason && formatRecall(rawInfo)) || (compound ? 'raw unavailable' : '');
-      if (table && !rawInfo.truncated) return `full raw JSON: ${rawPath}`;
+      if (table && !rawInfo.truncated) {
+        const ref = (rawInfo.compressed || rawPath.endsWith('.zst')) && rawInfo.id ? `outfold get ${rawInfo.id}` : rawPath;
+        return `full raw JSON: ${ref}`;
+      }
       return formatRecall(rawInfo) || defaultFormatRecall(rawInfo);
     };
 

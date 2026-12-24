@@ -6,14 +6,19 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { resolveCustomPath, resolveRuntimePaths } from '../config/paths.mjs';
 import { cleanAbandoned, tryLock } from './dir-lock.mjs';
 import { DEFAULT_CONFIG } from '../config/schema.mjs';
 
-const CACHE_NAME = /^r[0-9a-f]{12}\.txt$/;
+const CACHE_NAME = /^r[0-9a-f]{12}\.(?:zst|txt)$/;
 const MiB = 1024 * 1024;
 const LOCK_NAME = '.outfold-raw.lock';
-const STAGING_NAME = /^r[0-9a-f]{12}\.txt\.([1-9]\d{0,9})-[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}\.tmp$/;
+const STAGING_NAME = /^r[0-9a-f]{12}\.(?:zst|txt)\.([1-9]\d{0,9})-[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}\.tmp$/;
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+const ZSTD_OPTS = Object.freeze({ params: { [zlib.constants.ZSTD_c_compressionLevel]: 3 } });
+
+const stripCacheExt = (name) => name.replace(/\.(?:zst|txt)$/, '');
 
 function stagingOwner(name) {
   const match = STAGING_NAME.exec(name);
@@ -75,7 +80,7 @@ function cacheEntries(dir, { locked = false, strict = false } = {}) {
     const file = path.join(dir, name);
     try {
       const st = fs.lstatSync(file);
-      if (isCacheFile(st)) entries.push({ id: name.slice(0, -4), path: file, st });
+      if (isCacheFile(st)) entries.push({ id: stripCacheExt(name), path: file, st });
     } catch (err) {
       // Only ENOENT proves that the entry no longer occupies cache space.
       if (strict && err.code !== 'ENOENT') throw err;
@@ -238,19 +243,25 @@ export function resolveRawCacheEntry(idOrPath, rawCacheCfg = {}, env = process.e
   const raw = String(idOrPath || '').trim();
   if (!raw) return null;
   // Explicit paths still work after switching cache directories.
-  if (raw.endsWith('.txt') && (raw.includes('/') || raw.includes('\\'))) {
+  if ((raw.endsWith('.zst') || raw.endsWith('.txt')) && (raw.includes('/') || raw.includes('\\'))) {
     const abs = path.resolve(raw);
     try {
-      if (fs.lstatSync(abs).isFile()) return { id: path.basename(abs, '.txt'), path: abs };
+      if (fs.lstatSync(abs).isFile()) return { id: stripCacheExt(path.basename(abs)), path: abs };
     } catch {}
     return null;
   }
-  const prefix = raw.toLowerCase().replace(/^r/, '').replace(/\.txt$/, '');
+  const prefix = raw.toLowerCase().replace(/^r/, '').replace(/\.(?:zst|txt)$/, '');
   if (!/^[0-9a-f]{6,12}$/.test(prefix)) return null;
   const matches = listRawCacheEntries(rawCacheCfg, env).filter(e => e.id.slice(1).startsWith(prefix));
   if (matches.length !== 1) return null;
   const { id, path: file, bytes } = matches[0];
   return available(file, bytes) ? { id, path: file } : null;
+}
+
+export function readRawCacheFile(filePath) {
+  const buf = fs.readFileSync(filePath);
+  const isZst = filePath.endsWith('.zst') || (buf.length >= 4 && buf.subarray(0, 4).equals(ZSTD_MAGIC));
+  return isZst ? zlib.zstdDecompressSync(buf).toString('utf8') : buf.toString('utf8');
 }
 
 export function queryRawOutput(rawText, { range = '', queries = [], context = 2 } = {}) {
@@ -379,7 +390,7 @@ function publish(file, data, digest, limits) {
     if (!pruneCacheDir(entries, file, activeStat, limits)) {
       // Roll back only our own new entry, never a pre-existing snapshot.
       const st = fs.lstatSync(file, { throwIfNoEntry: false });
-      if (!previous && st && sameFile(staged, st)) removeEntry({ id: path.basename(file, '.txt'), path: file, st });
+      if (!previous && st && sameFile(staged, st)) removeEntry({ id: stripCacheExt(path.basename(file)), path: file, st });
       return false;
     }
     return { dev: activeStat.dev, ino: activeStat.ino, mtimeMs: activeStat.mtimeMs, digest };
@@ -413,16 +424,26 @@ export function saveRawOutput(rawText, rawCacheCfg = {}, env = process.env) {
     const buf = Buffer.alloc(Math.min(totalBytes, cap));
     const savedBytes = buf.write(rawText, 'utf8');
     const data = buf.subarray(0, savedBytes);
-    const digest = crypto.createHash('sha256').update(data).digest('hex');
+    const compressed = zlib.zstdCompressSync(data, ZSTD_OPTS);
+    if (compressed.length > maxBytes) return empty;
+    const digest = crypto.createHash('sha256').update(compressed).digest('hex');
     const id = 'r' + digest.slice(0, 12);
     const dir = resolveRawCacheDir(rawCacheCfg, env);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     if (!fs.lstatSync(dir).isDirectory()) return empty;
-    const file = path.join(dir, `${id}.txt`);
-    const identity = publish(file, data, digest, { maxFiles, maxBytes, ttlHours });
-    if (!identity || !available(file, savedBytes, identity)) return empty;
-    const info = { path: file, id, truncated: savedBytes < totalBytes, savedBytes, totalBytes };
-    return Object.defineProperty(info, 'isAvailable', { value: available.bind(null, file, savedBytes, identity) });
+    const file = path.join(dir, `${id}.zst`);
+    const identity = publish(file, compressed, digest, { maxFiles, maxBytes, ttlHours });
+    if (!identity || !available(file, compressed.length, identity)) return empty;
+    const info = {
+      path: file,
+      id,
+      truncated: savedBytes < totalBytes,
+      savedBytes,
+      totalBytes,
+      storedBytes: compressed.length,
+      compressed: true
+    };
+    return Object.defineProperty(info, 'isAvailable', { value: available.bind(null, file, compressed.length, identity) });
   } catch {
     return empty;
   }
@@ -433,6 +454,7 @@ export function formatRecallLabel(info) {
     return 'raw cache skipped (sensitive pattern detected)';
   }
   if (!info?.path) return '';
-  if (info.truncated) return `partial raw (${info.savedBytes}/${info.totalBytes} bytes): ${info.path}`;
-  return `full output: ${info.path}`;
+  const ref = (info.compressed || info.path.endsWith('.zst')) && info.id ? `outfold get ${info.id}` : info.path;
+  if (info.truncated) return `partial raw (${info.savedBytes}/${info.totalBytes} bytes): ${ref}`;
+  return `full output: ${ref}`;
 }

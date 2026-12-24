@@ -4,7 +4,7 @@
 
 > **Русская версия:** [README.ru.md](./README.ru.md) · **Architecture:** [ARCHITECTURE.md](./ARCHITECTURE.md)
 
-Deterministic, zero-build **tool-output compressor** for AI coding agents (**Antigravity**, **OpenCode 1.x & 2.x**, **Pi**, **Claude Code**, **DeepSeek Harness**, **Codex**, and universal CLI) — pure modular Node.js ESM (`>= 18`), 100% offline runtime, shared runtime + thin host delegates, unified alternate-screen TUI, and a modular lossless & smart compression pipeline.
+Deterministic, zero-build **tool-output compressor** for AI coding agents (**Antigravity**, **OpenCode 1.x & 2.x**, **Pi**, **Claude Code**, **DeepSeek Harness**, **Codex**, and universal CLI) — pure modular Node.js ESM (`>= 24`), 100% offline runtime, shared runtime + thin host delegates, unified alternate-screen TUI, and a modular lossless & smart compression pipeline.
 
 ## Why outfold? (vs RTK & tokf)
 

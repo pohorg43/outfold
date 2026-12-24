@@ -72,11 +72,11 @@ test('baseline-store: privacy-only hashes, activation threshold, and high-entrop
     assert.equal(active.okRuns, 2);
     assert.equal(active.knownCounts.get(h1), 2);
 
-    // Privacy check on disk file
-    const rawFile = fs.readFileSync(path.join(tmp, 'home', 'state', 'baselines.json'), 'utf8');
-    assert.equal(rawFile.includes('children_db'), false);
-    assert.equal(rawFile.includes('ghp_12345'), false);
-    assert.equal(rawFile.includes('ok chunk'), false);
+    // Privacy check on disk SQLite database
+    const rawFile = fs.readFileSync(path.join(tmp, 'home', 'state', 'outfold.db'));
+    assert.equal(rawFile.includes(Buffer.from('children_db')), false);
+    assert.equal(rawFile.includes(Buffer.from('ghp_12345')), false);
+    assert.equal(rawFile.includes(Buffer.from('ok chunk')), false);
 
     // Dynamic high-entropy command auto-disables itself after 3 unstable runs
     const dynKey = makeBaselineKey({ cwd: '/p', cmd: 'custom-random-dumper' });
@@ -154,7 +154,7 @@ test('hybrid baseline-anomalies is enabled by default, respects rules.disabled, 
     const driftRes = engine.process(drift5, { cmd, persistRaw: false, baselineKey, exitCode: 0 });
     assert.equal(/^  \+ L\d+:/m.test(driftRes.text), false);
 
-    // 4) Explicitly disabling baseline-anomalies via rules.disabled never writes baselines.json
+    // 4) Explicitly disabling baseline-anomalies via rules.disabled never writes baseline rows
     const tmpOff = fs.mkdtempSync(path.join(os.tmpdir(), 'outfold-hybrid-off-'));
     try {
       const envOff = { ...process.env, OUTFOLD_HOME: path.join(tmpOff, 'home'), OUTFOLD_CONFIG_DIR: path.join(tmpOff, 'cfg') };
@@ -166,7 +166,7 @@ test('hybrid baseline-anomalies is enabled by default, respects rules.disabled, 
         updateBaseline: (key, hashes, opts) => updateBaseline(key, hashes, { ...opts, env: envOff })
       });
       engOff.process(makeClean(1).join('\n') + '\n', { cmd, persistRaw: false, baselineKey, exitCode: 0 });
-      assert.equal(fs.existsSync(path.join(tmpOff, 'home', 'state', 'baselines.json')), false);
+      assert.equal(fs.existsSync(path.join(tmpOff, 'home', 'state', 'outfold.db')), false);
     } finally {
       fs.rmSync(tmpOff, { recursive: true, force: true });
     }

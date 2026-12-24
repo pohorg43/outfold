@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnCaptured } from '../src/core/spawn-captured.mjs';
+import { readRecentRows, readTotals } from '../src/storage/stats-store.mjs';
 
 const worker = fileURLToPath(new URL('../src/metrics/worker.mjs', import.meta.url));
 const cli = fileURLToPath(new URL('../bin/outfold.mjs', import.meta.url));
@@ -46,11 +47,12 @@ isolated('an in-flight legacy handoff is claimed once and unlinked despite one E
   assert.equal(fs.existsSync(file), false);
   assert.deepEqual(fs.readdirSync(scratch), []);
   assert.equal(start(worker, file).status, 0);
-  const state = path.join(dir, 'state');
-  const log = fs.readFileSync(path.join(state, 'stats.jsonl'), 'utf8');
-  assert.equal(log.includes('hello world'), false);
-  assert.equal(JSON.parse(log).tokenStatus, 'exact'); // exactly one JSON value
-  assert.equal(JSON.parse(fs.readFileSync(path.join(state, 'totals.json'))).cmds, 1);
+  const dbBuf = fs.readFileSync(path.join(dir, 'state', 'outfold.db'));
+  assert.equal(dbBuf.includes(Buffer.from('hello world')), false);
+  const rows = readRecentRows(10, { ...process.env, OUTFOLD_HOME: dir });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].tokenStatus, 'exact');
+  assert.equal(readTotals({ ...process.env, OUTFOLD_HOME: dir }).cmds, 1);
 });
 
 isolated('legacy worker leaves unrelated names, locations, content, modes and links alone', ({ dir, write, start }) => {

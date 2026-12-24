@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { clearRawCache, listRawCacheEntries, saveRawOutput } from '../src/storage/raw-cache.mjs';
+import { clearRawCache, listRawCacheEntries, readRawCacheFile, saveRawOutput } from '../src/storage/raw-cache.mjs';
 import { tryLock } from '../src/storage/dir-lock.mjs';
 
 const store = JSON.stringify(new URL('../src/storage/raw-cache.mjs', import.meta.url).href);
@@ -27,7 +27,7 @@ fixture('a live writer excludes publishing, eviction and clear; a crashed holder
   try {
     assert.equal(saveRawOutput('second', cfg).path, '');
     assert.equal(clearRawCache(cfg).removed, 0);
-    assert.equal(fs.readFileSync(original.path, 'utf8'), 'first');
+    assert.equal(readRawCacheFile(original.path), 'first');
     assert.equal(tryLock(dir, lock), undefined);
   } finally { unlock(); }
   const code = `import {tryLock} from ${mutex}; if (!tryLock(process.argv[1], '${lock}')) process.exit(1);`;
@@ -35,15 +35,14 @@ fixture('a live writer excludes publishing, eviction and clear; a crashed holder
   assert.equal(child.status, 0, child.error?.message || child.stderr.toString());
   assert.ok(fs.existsSync(path.join(dir, lock)));
   const fresh = saveRawOutput('third', cfg);
-  assert.equal(fs.readFileSync(fresh.path, 'utf8'), 'third');
+  assert.equal(readRawCacheFile(fresh.path), 'third');
   assert.equal(fs.existsSync(original.path), false);
   assert.deepEqual(fs.readdirSync(dir), [path.basename(fresh.path)]);
 });
 
 fixture('concurrent writers never mutually evict all entries or expose incomplete content', async dir => {
   const code = `
-    import fs from 'node:fs';
-    import {saveRawOutput} from ${store};
+    import { readRawCacheFile, saveRawOutput } from ${store};
     const [dir, id] = process.argv.slice(1);
     const cfg = { dir, maxFiles: 1 };
     for (let i = 0; i < 25; i++) {
@@ -51,7 +50,7 @@ fixture('concurrent writers never mutually evict all entries or expose incomplet
       const saved = saveRawOutput(text, cfg);
       if (!saved.path) continue; // another writer can hold the lock
       try {
-        if (fs.readFileSync(saved.path, 'utf8') !== text) throw Error('torn read');
+        if (readRawCacheFile(saved.path) !== text) throw Error('torn read');
       } catch (err) { if (err.code !== 'ENOENT') throw err; } // later eviction is legitimate
     }
   `;
@@ -64,6 +63,6 @@ fixture('concurrent writers never mutually evict all entries or expose incomplet
   }));
   const entries = listRawCacheEntries({ dir });
   assert.equal(entries.length, 1);
-  assert.match(fs.readFileSync(entries[0].path, 'utf8'), /^([a-d])\1{9999}\d{1,2}$/);
+  assert.match(readRawCacheFile(entries[0].path), /^([a-d])\1{9999}\d{1,2}$/);
   assert.deepEqual(fs.readdirSync(dir), [path.basename(entries[0].path)]);
 });

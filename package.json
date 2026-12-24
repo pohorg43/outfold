@@ -1,6 +1,6 @@
 {
   "name": "outfold",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "description": "Deterministic, zero-build tool-output compressor for AI coding agents (Antigravity, OpenCode, Pi, Claude Code, DeepSeek Harness, Codex, and universal CLI).",
   "type": "module",
   "main": "./src/core/engine.mjs",
@@ -41,7 +41,7 @@
     "url": "https://github.com/pohorg43/outfold/issues"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=24.0.0"
   },
   "keywords": [
     "outfold",

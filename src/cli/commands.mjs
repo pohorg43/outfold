@@ -214,7 +214,7 @@ export function cmdDoctor(env = process.env) {
   const rtkVer = getRtkVersion(rtkBin);
   const rtkRwOk = rtkBin ? Boolean(tryRtkRewrite('git status', rtkBin)) : true;
   const checks = [
-    { name: 'node', ok: Number.parseInt(process.versions.node, 10) >= 18, detail: `v${process.versions.node} (${process.platform}/${process.arch})` },
+    { name: 'node', ok: Number.parseInt(process.versions.node, 10) >= 24, detail: `v${process.versions.node} (${process.platform}/${process.arch})` },
     checkRuntimeDelivery(REPO_ROOT, paths.runtimeDir),
     { name: 'config', ok: true, detail: `${paths.globalConfigFile} (mode=${cfg.mode}, mcp=${cfg.mcpPolicy})` },
     {

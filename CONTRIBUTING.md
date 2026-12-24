@@ -2,7 +2,7 @@
 
 ## Engineering Rules
 
-1. **Zero npm runtime dependencies & zero build step:** Keep `src/` pure Node.js ESM (`>= 18`).
+1. **Zero npm runtime dependencies & zero build step:** Keep `src/` pure Node.js ESM (`>= 24`).
 2. **Keep `src/core/` and `src/rules/` pure (zero IO):** Never import `fs`, `child_process`, or `process.env` inside rule modules — inject dependencies via `createEngine(config, deps)`.
 3. **No personal or niche hardcodes:** Every rule must apply broadly across ecosystems and never censor legitimate diagnostics (`V/D/I` logs, warnings, hex error codes, latency spikes).
 4. **Tests are mandatory:** Add deterministic + idempotent test cases under `test/` and run `npm test` before submitting.

@@ -1,16 +1,15 @@
 /**
- * Optional, local-only detailed decision logger (`debugLog.enabled`, off by default).
+ * Optional, local-only detailed decision logger (`debugLog.enabled`, off by default)
+ * backed by `state/outfold.db` (`node:sqlite`).
  *
  * Privacy guarantee:
  * - Never writes raw command outputs, raw CLI arguments, file paths, usernames, or secrets.
  * - Commands are reduced immediately to anonymized buckets (`describeCommandBucket`).
- * - Output structure is summarized strictly as numeric/boolean `shape` metrics so developers
- *   can diagnose missed compression vectors without ever seeing private content.
+ * - Output structure is summarized strictly as numeric/boolean `shape` metrics.
  */
 
-import fs from 'node:fs';
-import path from 'node:path';
 import { resolveRuntimePaths } from '../config/paths.mjs';
+import { runTx, withStateDb } from './db.mjs';
 import { describeCommandBucket } from './stats-store.mjs';
 
 const DEFAULT_MAX_KB = 512;
@@ -60,27 +59,12 @@ export function computeOutputShape(text) {
   };
 }
 
-function rotateIfNeeded(file, maxBytes) {
-  try {
-    const st = fs.statSync(file, { throwIfNoEntry: false });
-    if (!st || st.size <= maxBytes) return;
-    const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
-    const kept = lines.slice(-Math.max(1, Math.floor(lines.length / 2))).join('\n') + '\n';
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, kept, { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmp, file);
-  } catch {
-    // Fail open — logging must never break command execution.
-  }
-}
-
 export function recordDebugEvent(event, cfg, env = process.env) {
   if (!cfg?.debugLog?.enabled) return false;
   try {
-    const { stateDir, debugLogFile } = resolveRuntimePaths(env);
-    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const ts = Date.now();
     const entry = {
-      ts: Date.now(),
+      ts,
       host: String(event?.host || 'cli'),
       phase: String(event?.phase || 'exec'),
       tool: String(event?.tool || 'shell'),
@@ -102,9 +86,18 @@ export function recordDebugEvent(event, cfg, env = process.env) {
       : null;
     if (shape) entry.shape = shape;
 
-    fs.appendFileSync(debugLogFile, JSON.stringify(entry) + '\n', { encoding: 'utf8', mode: 0o600 });
-    const maxBytes = Math.max(64, Number(cfg.debugLog?.maxKb || DEFAULT_MAX_KB)) * 1024;
-    rotateIfNeeded(debugLogFile, maxBytes);
+    const maxEntries = Math.max(256, Math.round(Math.max(64, Number(cfg.debugLog?.maxKb || DEFAULT_MAX_KB)) * 4));
+    withStateDb(env, (db) => runTx(db, () => {
+      db.prepare('INSERT INTO debug_events (ts, payload_json) VALUES (?, ?)').run(ts, JSON.stringify(entry));
+      const count = db.prepare('SELECT COUNT(*) AS n FROM debug_events').get()?.n || 0;
+      if (count > maxEntries + 128) {
+        db.prepare(`
+          DELETE FROM debug_events WHERE id IN (
+            SELECT id FROM debug_events ORDER BY id ASC LIMIT ?
+          )
+        `).run(count - maxEntries);
+      }
+    }));
     return true;
   } catch {
     return false;
@@ -112,43 +105,46 @@ export function recordDebugEvent(event, cfg, env = process.env) {
 }
 
 export function readDebugEvents(limit = 100, env = process.env) {
-  const { debugLogFile } = resolveRuntimePaths(env);
-  if (!fs.existsSync(debugLogFile)) return [];
   try {
-    const lines = fs.readFileSync(debugLogFile, 'utf8').split('\n').filter(Boolean);
-    const rows = [];
-    for (const ln of lines.slice(-Math.max(limit * 2, 200))) {
-      try {
-        rows.push(JSON.parse(ln));
-      } catch {}
-    }
-    return rows.slice(-limit);
+    const cap = Math.max(1, Math.min(2000, Number(limit) || 100));
+    return withStateDb(env, (db) => {
+      const rows = db.prepare('SELECT payload_json FROM debug_events ORDER BY id DESC LIMIT ?').all(cap);
+      const out = [];
+      for (const r of rows.reverse()) {
+        try { out.push(JSON.parse(r.payload_json)); } catch {}
+      }
+      return out;
+    }, { create: false, fallback: [] });
   } catch {
     return [];
   }
 }
 
 export function getDebugLogStats(env = process.env) {
-  const { debugLogFile } = resolveRuntimePaths(env);
+  const { stateDbFile } = resolveRuntimePaths(env);
   try {
-    const st = fs.statSync(debugLogFile, { throwIfNoEntry: false });
-    if (!st || !st.isFile()) return { exists: false, file: debugLogFile, entries: 0, bytes: 0 };
-    const text = fs.readFileSync(debugLogFile, 'utf8');
-    const entries = text ? text.split('\n').filter(Boolean).length : 0;
-    return { exists: true, file: debugLogFile, entries, bytes: st.size };
+    return withStateDb(env, (db) => {
+      const row = db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(payload_json)), 0) AS bytes FROM debug_events').get();
+      const entries = Number(row?.n || 0);
+      const bytes = Number(row?.bytes || 0);
+      return { exists: entries > 0, file: stateDbFile, entries, bytes };
+    }, { create: false, fallback: { exists: false, file: stateDbFile, entries: 0, bytes: 0 } });
   } catch {
-    return { exists: false, file: debugLogFile, entries: 0, bytes: 0 };
+    return { exists: false, file: stateDbFile, entries: 0, bytes: 0 };
   }
 }
 
 export function clearDebugLog(env = process.env) {
-  const { debugLogFile } = resolveRuntimePaths(env);
+  const { stateDbFile } = resolveRuntimePaths(env);
   try {
-    const st = fs.statSync(debugLogFile, { throwIfNoEntry: false });
-    if (!st) return { removed: false, freedBytes: 0, file: debugLogFile };
-    fs.unlinkSync(debugLogFile);
-    return { removed: true, freedBytes: st.size, file: debugLogFile };
+    return withStateDb(env, (db) => runTx(db, () => {
+      const row = db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(payload_json)), 0) AS bytes FROM debug_events').get();
+      const entries = Number(row?.n || 0);
+      const freedBytes = Number(row?.bytes || 0);
+      if (entries > 0) db.prepare('DELETE FROM debug_events').run();
+      return { removed: entries > 0, freedBytes, file: stateDbFile };
+    }), { create: false, fallback: { removed: false, freedBytes: 0, file: stateDbFile } });
   } catch {
-    return { removed: false, freedBytes: 0, file: debugLogFile };
+    return { removed: false, freedBytes: 0, file: stateDbFile };
   }
 }

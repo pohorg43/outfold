@@ -5,6 +5,7 @@ export {
   containsSensitiveSecrets,
   listRawCacheEntries,
   resolveRawCacheEntry,
+  readRawCacheFile,
   queryRawOutput,
   saveRawOutput,
   formatRecallLabel

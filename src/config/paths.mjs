@@ -65,6 +65,7 @@ export function resolveRuntimePaths(env = process.env) {
       ? path.resolve(expandHome(env.OUTFOLD_CONFIG, env))
       : path.join(configDir, 'config.json'),
     defaultRawCacheDir: path.join(tmp, 'outfold-raw-cache'),
+    stateDbFile: path.join(homeDir, 'state', 'outfold.db'),
     statsFile: path.join(homeDir, 'state', 'stats.jsonl'),
     totalsFile: path.join(homeDir, 'state', 'totals.json'),
     debugLogFile: path.join(homeDir, 'state', 'debug.jsonl')

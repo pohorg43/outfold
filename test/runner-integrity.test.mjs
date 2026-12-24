@@ -9,6 +9,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { isBinaryBuffer } from '../src/core/classify.mjs';
+import { readRecentRows, readTotals } from '../src/storage/stats-store.mjs';
 
 const BIN = fileURLToPath(new URL('../bin/outfold.mjs', import.meta.url));
 const win = process.platform === 'win32';
@@ -127,10 +128,9 @@ test('run: failed detached metrics spawn cannot override exit 7 or leave a paylo
     assert.deepEqual(fs.readdirSync(dir).filter(f => f.startsWith('outfold-stat-')), []);
     const scratch = path.join(dir, 'outfold-jobs');
     assert.deepEqual(fs.readdirSync(scratch).filter(f => f.startsWith('outfold-stat-')), []);
-    const state = path.join(dir, 'state');
-    const rows = fs.readFileSync(path.join(state, 'stats.jsonl'), 'utf8').trim().split('\n');
-    assert.deepEqual(rows.map(line => JSON.parse(line).tokenStatus), ['skipped']);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(state, 'totals.json'), 'utf8')).cmds, 1);
+    const rows = readRecentRows(10, env);
+    assert.deepEqual(rows.map(r => r.tokenStatus), ['skipped']);
+    assert.equal(readTotals(env).cmds, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

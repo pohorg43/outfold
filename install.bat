@@ -2,7 +2,7 @@
 setlocal
 where node >nul 2>nul
 if errorlevel 1 (
-  echo outfold requires Node.js ^>= 18 ^(https://nodejs.org^)
+  echo outfold requires Node.js ^>= 24 ^(https://nodejs.org^)
   pause
   exit /b 1
 )

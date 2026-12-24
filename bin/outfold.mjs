@@ -55,9 +55,8 @@ async function main() {
   }
 
   if (cmd === 'get') {
-    const fs = await import('node:fs');
     const { loadConfig } = await import('../src/config/loader.mjs');
-    const { listRawCacheEntries, resolveRawCacheEntry, queryRawOutput } = await import('../src/storage/raw-cache.mjs');
+    const { listRawCacheEntries, readRawCacheFile, resolveRawCacheEntry, queryRawOutput } = await import('../src/storage/raw-cache.mjs');
     const cfg = loadConfig({ host: flagValue('--host') || 'cli' });
     if (args.includes('--list')) {
       const entries = listRawCacheEntries(cfg.rawCache);
@@ -97,7 +96,7 @@ async function main() {
       console.error(`outfold get: cache entry not found or invalid ID: ${target}`);
       process.exit(1);
     }
-    const raw = fs.readFileSync(entry.path, 'utf8');
+    const raw = readRawCacheFile(entry.path);
     const res = queryRawOutput(raw, { range, queries, context });
     process.stdout.write(res.text);
     return;

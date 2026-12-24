@@ -2,7 +2,7 @@
 
 > **English:** [README.md](./README.md) · **Архитектура:** [ARCHITECTURE.md](./ARCHITECTURE.md)
 
-Детерминированный **компрессор выводов инструментов** для AI-агентов (**Antigravity**, **OpenCode 1.x и 2.x**, **Pi**, **Claude Code**, **DeepSeek Harness**, **Codex** и универсальный CLI) — чистый модульный Node.js ESM (`>= 18`) без сборки и npm-зависимостей, 100% офлайн-рантайм, единое ядро + тонкие делегаты, лаконичный alternate-screen TUI и модульный конвейер lossless и smart сжатия.
+Детерминированный **компрессор выводов инструментов** для AI-агентов (**Antigravity**, **OpenCode 1.x и 2.x**, **Pi**, **Claude Code**, **DeepSeek Harness**, **Codex** и универсальный CLI) — чистый модульный Node.js ESM (`>= 24`) без сборки и npm-зависимостей, 100% офлайн-рантайм, единое ядро + тонкие делегаты, лаконичный alternate-screen TUI и модульный конвейер lossless и smart сжатия.
 
 ## Зачем outfold? (в сравнении с RTK и tokf)
 

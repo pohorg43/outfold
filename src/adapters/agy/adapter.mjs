@@ -136,7 +136,7 @@ export const agyAdapter = {
       version,
       description: 'Thin Google Antigravity delegate for outfold.',
       type: 'module',
-      engines: { node: '>=18.0.0' },
+      engines: { node: '>=24.0.0' },
       license: 'MIT'
     });
     writeJsonPretty(path.join(dst, 'hooks.json'), {

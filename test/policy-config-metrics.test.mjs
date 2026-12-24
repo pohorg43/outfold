@@ -195,8 +195,8 @@ test('Config precedence, Tool/MCP policy, Shell policy, RTK attribution, and Tok
       const totals = readTotals(env);
       assert.equal(totals.tokenizedRows, 1);
       assert.equal(totals.savedTokens, 1);
-      const statsRaw = fs.readFileSync(path.join(tmp, 'home', 'state', 'stats.jsonl'), 'utf8');
-      assert.ok(!statsRaw.includes(secret));
+      const dbBuf = fs.readFileSync(path.join(tmp, 'home', 'state', 'outfold.db'));
+      assert.equal(dbBuf.includes(Buffer.from(secret)), false);
 
       // Detached worker writes exact cl100k_base asynchronously
       recordStatDetached({ host: 'agy', mode: 'smart', tool: 'shell', rawChars: 30, outChars: 10, savedChars: 20, rules: ['repeat-lines'], cmd: 'bg', rawText: 'hello world hello world hello', cleanedText: 'hello' }, env);

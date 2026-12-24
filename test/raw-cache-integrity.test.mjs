@@ -4,14 +4,18 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import {
-  clearRawCache, formatRecallLabel, getRawCacheStats, listRawCacheEntries, resolveRawCacheDir, resolveRawCacheEntry, saveRawOutput
+  clearRawCache, formatRecallLabel, getRawCacheStats, listRawCacheEntries, readRawCacheFile, resolveRawCacheDir, resolveRawCacheEntry, saveRawOutput
 } from '../src/storage/raw-cache.mjs';
 
 const MiB = 1024 * 1024;
 const old = new Date(Date.now() - 48 * 3600 * 1000);
 const future = new Date(Date.now() + 60 * 1000);
-const rawName = data => 'r' + createHash('sha256').update(data).digest('hex').slice(0, 12) + '.txt';
+const ZSTD_OPTS = { params: { [zlib.constants.ZSTD_c_compressionLevel]: 3 } };
+const zstdBuf = (data) => zlib.zstdCompressSync(Buffer.isBuffer(data) ? data : Buffer.from(data), ZSTD_OPTS);
+const rawName = (data) => 'r' + createHash('sha256').update(zstdBuf(data)).digest('hex').slice(0, 12) + '.zst';
+const legacyTxtName = (data) => 'r' + createHash('sha256').update(data).digest('hex').slice(0, 12) + '.txt';
 
 function fixture(fn) {
   return (t) => {
@@ -22,7 +26,8 @@ function fixture(fn) {
       fs.utimesSync(file, time, time);
       return file;
     };
-    write.entry = (data, time) => write(rawName(data), data, time);
+    write.entry = (data, time) => write(rawName(data), zstdBuf(data), time);
+    write.legacyEntry = (data, time) => write(legacyTxtName(data), data, time);
     try { fn({ dir }, write, t); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   };
 }
@@ -43,8 +48,8 @@ test('the smaller byte cap keeps the longest complete UTF-8 prefix, including ex
       assert.equal(info.truncated, true);
       assert.equal(info.savedBytes, MiB - spare);
       assert.equal(info.totalBytes, Buffer.byteLength(text));
-      assert.ok(fs.readFileSync(info.path).equals(Buffer.from(prefix)));
-      assert.equal(formatRecallLabel(info), `partial raw (${info.savedBytes}/${info.totalBytes} bytes): ${info.path}`);
+      assert.equal(readRawCacheFile(info.path), prefix);
+      assert.equal(formatRecallLabel(info), `partial raw (${info.savedBytes}/${info.totalBytes} bytes): outfold get ${info.id}`);
       assert.ok(getRawCacheStats(cfg).bytes <= maxMb * MiB);
     }
   }
@@ -52,8 +57,9 @@ test('the smaller byte cap keeps the longest complete UTF-8 prefix, including ex
   const full = saveRawOutput(exact, { ...cfg, maxMb: 1 });
   assert.equal(full.truncated, false);
   assert.equal(full.savedBytes, MiB);
-  assert.ok(fs.readFileSync(full.path).equals(Buffer.from(exact)));
-  assert.equal(formatRecallLabel(full), `full output: ${full.path}`);
+  assert.equal(readRawCacheFile(full.path), exact);
+  assert.equal(formatRecallLabel(full), `full output: outfold get ${full.id}`);
+  assert.ok(full.storedBytes < full.savedBytes);
 }));
 
 test('disabled saves and secrets beyond the byte cap never publish an entry', fixture((cfg) => {
@@ -74,13 +80,13 @@ test('ties use the ID, while the current file wins even over future mtimes', fix
   });
   assert.deepEqual(listRawCacheEntries(cfg).map(e => e.path), [a, first.path]);
   const next = saveRawOutput('next', { ...cfg, maxFiles: 1 });
-  assert.equal(fs.readFileSync(next.path, 'utf8'), 'next');
+  assert.equal(readRawCacheFile(next.path), 'next');
   assert.equal(resolveRawCacheEntry(first.id, cfg), null);
-  assert.deepEqual(getRawCacheStats(cfg), { dir: cfg.dir, files: 1, bytes: 4 });
+  assert.deepEqual(getRawCacheStats(cfg), { dir: cfg.dir, files: 1, bytes: next.storedBytes });
 }));
 
 test('byte eviction does not spend a file slot; TTL zero keeps old entries until bounded cleanup', fixture((cfg, write) => {
-  const tooBig = write.entry('a'.repeat(MiB + 1), future);
+  const tooBig = write.legacyEntry('a'.repeat(MiB + 1), future);
   const small = write.entry('b', old);
   const current = saveRawOutput('c', { ...cfg, maxFiles: 2, maxMb: 1, ttlHours: 0 });
   assert.equal(fs.existsSync(tooBig), false);
@@ -95,15 +101,16 @@ test('stats, list, pruning and clear share the exact cache namespace; get keeps 
     'R0123456789AB.txt', 'rdcba98765432.TXT', 'rabcdef012345.txt.tmp', '.pending.txt'].map(name => write(name, 'keep'));
   const folder = path.join(cfg.dir, 'rcccccccccccc.txt');
   fs.mkdirSync(folder);
-  const one = write.entry('one');
-  write.entry('two');
+  const one = write.legacyEntry('one');
+  write.legacyEntry('two');
   assert.deepEqual(getRawCacheStats(cfg), { dir: cfg.dir, files: 2, bytes: 6 });
   assert.equal(listRawCacheEntries(cfg).length, 2);
   assert.equal(resolveRawCacheEntry(path.basename(one).toUpperCase(), cfg).path, one);
   assert.equal(resolveRawCacheEntry(one, cfg).id, path.basename(one, '.txt'));
+  assert.equal(readRawCacheFile(one), 'one');
   const saved = saveRawOutput('one left', { ...cfg, maxFiles: 1 });
   assert.equal(resolveRawCacheEntry(saved.id.slice(1, 7), cfg).path, saved.path);
-  assert.deepEqual(clearRawCache(cfg), { dir: cfg.dir, removed: 1, freedBytes: 8 });
+  assert.deepEqual(clearRawCache(cfg), { dir: cfg.dir, removed: 1, freedBytes: saved.storedBytes });
   assert.equal(resolveRawCacheEntry(saved.path, cfg), null);
   for (const file of foreign) assert.equal(fs.readFileSync(file, 'utf8'), 'keep');
   assert.ok(fs.statSync(folder).isDirectory());
@@ -113,19 +120,21 @@ test('cleanup skips a refreshed file, and only counts successful unlinks', fixtu
   const expired = write.entry('old', new Date(old.getTime() + 60000));
   const refreshed = write.entry('renewed');
   const busy = write.entry('busy');
+  let current;
   const cleared = intercept('unlinkSync', (unlink, file) => {
     if (file === expired) fs.utimesSync(refreshed, future, future);
     if (file === busy) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
     unlink(file);
   }, () => {
-    const current = saveRawOutput('fresh', cfg);
-    assert.equal(fs.readFileSync(current.path, 'utf8'), 'fresh');
+    current = saveRawOutput('fresh', cfg);
+    assert.equal(readRawCacheFile(current.path), 'fresh');
     assert.equal(fs.existsSync(expired), false);
-    assert.equal(fs.readFileSync(refreshed, 'utf8'), 'renewed');
+    assert.equal(readRawCacheFile(refreshed), 'renewed');
     return clearRawCache(cfg);
   });
-  assert.deepEqual(cleared, { dir: cfg.dir, removed: 2, freedBytes: 12 });
-  assert.deepEqual(getRawCacheStats(cfg), { dir: cfg.dir, files: 1, bytes: 4 });
+  const expectedFreed = current.storedBytes + zstdBuf('renewed').length;
+  assert.deepEqual(cleared, { dir: cfg.dir, removed: 2, freedBytes: expectedFreed });
+  assert.deepEqual(getRawCacheStats(cfg), { dir: cfg.dir, files: 1, bytes: zstdBuf('busy').length });
 }));
 
 test('shared and foreign-owned files are not cache entries even with a matching name', fixture((cfg, write) => {
@@ -142,8 +151,8 @@ test('shared and foreign-owned files are not cache entries even with a matching 
     assert.deepEqual(listRawCacheEntries(cfg).map(e => e.path), [current.path]);
     assert.equal(clearRawCache(cfg).removed, 1);
   });
-  assert.equal(fs.readFileSync(linked, 'utf8'), 'linked');
-  if (foreign) assert.equal(fs.readFileSync(foreign, 'utf8'), 'foreign');
+  assert.equal(readRawCacheFile(linked), 'linked');
+  if (foreign) assert.equal(readRawCacheFile(foreign), 'foreign');
 }));
 
 test('a link posing as the current entry is neither followed nor replaced', fixture((cfg, write, t) => {
@@ -169,8 +178,8 @@ test('overlapping saves publish only complete files and never sweep an active st
     write(fd, data);
     const tmp = fs.readdirSync(cfg.dir).map(name => path.join(cfg.dir, name))
       .find(file => file.endsWith('.tmp') && !seen.some(e => e.tmp === file));
-    const dest = tmp.slice(0, tmp.lastIndexOf('.txt.') + 4);
-    seen.push({ tmp, dest, content: fs.readFileSync(tmp, 'utf8'), visible: fs.existsSync(dest) });
+    const dest = tmp.slice(0, tmp.lastIndexOf('.zst.') + 4);
+    seen.push({ tmp, dest, content: readRawCacheFile(tmp), visible: fs.existsSync(dest) });
     if (seen.length === 1) {
       clearRawCache(cfg);
       saveRawOutput('other', cfg);
@@ -181,8 +190,8 @@ test('overlapping saves publish only complete files and never sweep an active st
   assert.equal(new Set(seen.map(e => e.tmp)).size, 3);
   assert.ok(seen.every(e => !e.visible && path.dirname(e.tmp) === cfg.dir));
   assert.ok(seen.every(e => e.tmp.startsWith(`${e.dest}.${process.pid}-`)));
-  assert.equal(fs.readFileSync(outer.path, 'utf8'), 'shared');
-  assert.equal(fs.readFileSync(seen[1].dest, 'utf8'), 'other');
+  assert.equal(readRawCacheFile(outer.path), 'shared');
+  assert.equal(readRawCacheFile(seen[1].dest), 'other');
   assert.equal(fs.readdirSync(cfg.dir).length, 2);
 }));
 
@@ -198,7 +207,7 @@ test('failed writes or publication keep the prior snapshot and clean only this a
     assert.equal(failed.id, '');
     assert.equal(formatRecallLabel(failed), '');
     assert.deepEqual(fs.readdirSync(cfg.dir), [path.basename(initial.path)]);
-    assert.equal(fs.readFileSync(initial.path, 'utf8'), 'stable');
+    assert.equal(readRawCacheFile(initial.path), 'stable');
   }
 }));
 
@@ -228,7 +237,7 @@ test('an evicted writer stops pruning and never returns a dead path', fixture((c
   assert.equal(result.id, '');
   assert.equal(result.savedBytes, 0);
   assert.equal(formatRecallLabel(result), '');
-  assert.equal(fs.readFileSync(survivor, 'utf8'), 'survivor');
+  assert.equal(readRawCacheFile(survivor), 'survivor');
 }));
 
 test('lookup requires an unambiguous prefix even for legacy filenames', fixture((cfg, write) => {
@@ -245,16 +254,16 @@ test('same-UID text masquerading as an entry survives pruning, clear and attempt
   const clash = write(rawName('abc'), 'xyz');
   const limited = { ...cfg, maxFiles: 1 };
   const fresh = saveRawOutput('fresh', limited);
-  assert.equal(fs.readFileSync(fresh.path, 'utf8'), 'fresh');
+  assert.equal(readRawCacheFile(fresh.path), 'fresh');
   assert.equal(saveRawOutput('abc', limited).path, '');
-  assert.deepEqual(clearRawCache(cfg), { dir: cfg.dir, removed: 1, freedBytes: 5 });
+  assert.deepEqual(clearRawCache(cfg), { dir: cfg.dir, removed: 1, freedBytes: fresh.storedBytes });
   assert.equal(fs.readFileSync(fake, 'utf8'), 'foreign');
   assert.equal(fs.readFileSync(clash, 'utf8'), 'xyz');
 }));
 
 test('an existing case alias is not replaced even if its contents match', fixture((cfg, write) => {
   const name = rawName('same');
-  const file = write(name, 'same');
+  const file = write(name, zstdBuf('same'));
   const before = fs.statSync(file).mtimeMs;
   // Simulate case-insensitive lookup: lstat succeeds but the directory spells the name differently.
   const result = intercept('readdirSync', (read, ...args) => read(...args).map(n => n === name ? n.toUpperCase() : n),
@@ -265,7 +274,7 @@ test('an existing case alias is not replaced even if its contents match', fixtur
 }));
 
 test('ordinary inserts do not read existing content; eviction hashes only its victim in chunks', fixture((cfg, write) => {
-  const big = write.entry('x'.repeat(2 * MiB + 1), future);
+  const big = write.legacyEntry('x'.repeat(2 * MiB + 1), future);
   const reads = [];
   const track = (read, fd, buf, ...args) => {
     reads.push(buf.length);
@@ -280,7 +289,7 @@ test('ordinary inserts do not read existing content; eviction hashes only its vi
 }));
 
 test('a busy old entry counts toward both byte and file caps; failed inserts roll back', fixture((cfg, write) => {
-  const busy = write.entry('x'.repeat(MiB));
+  const busy = write.legacyEntry('x'.repeat(MiB));
   for (const limits of [{ maxFiles: 1 }, { maxMb: 1 }]) {
     const failed = intercept('unlinkSync', (unlink, file) => {
       if (file === busy) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
@@ -315,7 +324,7 @@ test('isAvailable is private to the live result and checks size, owner and evict
   assert.equal(Object.hasOwn(info, 'isAvailable'), true);
   assert.equal(Object.keys(info).includes('isAvailable'), false);
   assert.deepEqual(JSON.parse(JSON.stringify(info)), {
-    path: info.path, id: info.id, truncated: false, savedBytes: 3, totalBytes: 3
+    path: info.path, id: info.id, truncated: false, savedBytes: 3, totalBytes: 3, storedBytes: info.storedBytes, compressed: true
   });
   if (process.getuid) {
     const live = intercept('lstatSync', (lstat, ...args) => {
@@ -352,7 +361,7 @@ test('scan errors abort before publication; a vanished candidate does not spend 
   const limited = { ...cfg, maxFiles: 1 };
   let published = false;
   const failed = intercept('renameSync', (rename, src, dest) => {
-    if (dest.endsWith('.txt')) published = true;
+    if (dest.endsWith('.zst')) published = true;
     return rename(src, dest);
   }, () => intercept('lstatSync', (stat, file, ...args) => {
     if (file === oldFile) throw Object.assign(new Error('I/O error'), { code: 'EIO' });
@@ -365,7 +374,7 @@ test('scan errors abort before publication; a vanished candidate does not spend 
     if (file === oldFile) fs.unlinkSync(oldFile);
     return stat(file, ...args);
   }, () => saveRawOutput('new', limited));
-  assert.equal(fs.readFileSync(current.path, 'utf8'), 'new');
+  assert.equal(readRawCacheFile(current.path), 'new');
   assert.deepEqual(fs.readdirSync(cfg.dir), [path.basename(current.path)]);
 }));
 
@@ -474,7 +483,7 @@ test('only lock holders sweep abandoned raw stages and lock candidates, never li
     assert.deepEqual(listRawCacheEntries({ dir }), []);
     assert.deepEqual(probes, []);
     const saved = saveRawOutput('published', { dir });
-    assert.equal(fs.readFileSync(saved.path, 'utf8'), 'published');
+    assert.equal(readRawCacheFile(saved.path), 'published');
     assert.equal(fs.existsSync(abandoned), false);
     assert.equal(fs.existsSync(candidate), false);
     const another = leave(stage(dead));

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createEngine } from '../src/core/engine.mjs';
 import { normalizeConfig } from '../src/config/schema.mjs';
-import { formatRecallLabel, saveRawOutput } from '../src/storage/raw-cache.mjs';
+import { formatRecallLabel, readRawCacheFile, saveRawOutput } from '../src/storage/raw-cache.mjs';
 
 const log = Array.from({ length: 420 }, (_, i) => `row-${i} x${(i * 167) % 15183} record`).join('\n');
 
@@ -17,7 +17,7 @@ test('eviction by another hook before finish never leaves a stale recall marker'
     const engine = createEngine(normalizeConfig({ rules: { enabled: ['cross-output-dedup'] } }, 'agy'), {
       saveRaw(text) {
         saved = saveRawOutput(text, cache);
-        assert.equal(fs.readFileSync(saved.path, 'utf8'), log);
+        assert.equal(readRawCacheFile(saved.path), log);
         return saved;
       },
       formatRecallLabel, hashLine: text => text,
