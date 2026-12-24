@@ -179,22 +179,24 @@ export function describeCommandBucket(rawCmd, tool = 'shell') {
 export function readLowSavingsCandidates(limit = 6, env = process.env) {
   try {
     return withStateDb(env, (db) => {
-      const rows = db.prepare('SELECT cmd, tool, raw_chars, out_chars, used_rtk FROM stats_rows WHERE raw_chars >= 400').all();
+      const rows = db.prepare('SELECT cmd, tool, raw_chars, out_chars, out_tokens, used_rtk FROM stats_rows WHERE raw_chars >= 400').all();
       const buckets = new Map();
       for (const r of rows) {
         const raw = Number(r.raw_chars || 0);
         const out = Number(r.out_chars || 0);
+        const outTok = Number.isFinite(r.out_tokens) && r.out_tokens > 0 ? Number(r.out_tokens) : Math.round(out / 3.5);
         const key = describeCommandBucket(r.cmd, r.tool);
-        const b = buckets.get(key) || { bucket: key, runs: 0, rtkRuns: 0, raw: 0, out: 0 };
+        const b = buckets.get(key) || { bucket: key, runs: 0, rtkRuns: 0, raw: 0, out: 0, impactTokens: 0 };
         b.runs++;
         if (r.used_rtk) b.rtkRuns++;
         b.raw += raw;
         b.out += out;
+        b.impactTokens += outTok;
         buckets.set(key, b);
       }
       return [...buckets.values()]
         .filter((b) => b.raw >= 1200 && (b.raw - b.out) / b.raw < 0.25)
-        .sort((a, b) => b.out - a.out)
+        .sort((a, b) => (b.impactTokens - a.impactTokens) || (b.out - a.out))
         .slice(0, limit);
     }, { create: false, fallback: [] });
   } catch {

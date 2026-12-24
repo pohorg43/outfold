@@ -202,6 +202,13 @@ export const dshAdapter = {
     if (/dsh-hooks-claude-code/i.test(patchRaw)) {
       issues.push('info: `dsh-hooks-claude-code` bridge detected — if it also runs outfold Claude hooks, disable one to avoid double filtering');
     }
-    return { ok: issues.every((i) => i.startsWith('info:')), issues };
+    const pluginsDir = path.dirname(state.pluginFile);
+    const hasStandaloneRtk =
+      /(?:^|\n)\s*(?:id:\s*rtk\b|.*rtk-rewrite)/im.test(patchRaw) ||
+      (fs.existsSync(pluginsDir) && fs.readdirSync(pluginsDir).some((n) => /^rtk(?:[-_.]|$)/i.test(n)));
+    if (hasStandaloneRtk) {
+      issues.push('info: standalone `rtk` plugin detected in DSH — outfold runs post-tool only, so pre-rewrite works in cascade');
+    }
+    return { ok: issues.every((i) => i.startsWith('warn:') || i.startsWith('info:')), issues };
   }
 };

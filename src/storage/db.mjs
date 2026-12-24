@@ -271,6 +271,43 @@ function hasLegacyFiles(paths) {
   );
 }
 
+function isSymlinkPath(file) {
+  try {
+    return fs.lstatSync(file).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Safely deletes the SQLite state database and its WAL/SHM/journal sidecars,
+ * refusing to touch symlinks or unrelated files.
+ */
+export function purgeStateDb(env = process.env) {
+  const paths = resolveRuntimePaths(env);
+  const targets = [
+    paths.stateDbFile,
+    `${paths.stateDbFile}-wal`,
+    `${paths.stateDbFile}-shm`,
+    `${paths.stateDbFile}-journal`
+  ];
+  let removed = 0;
+  let skippedSymlinks = 0;
+  for (const file of targets) {
+    if (isSymlinkPath(file)) {
+      skippedSymlinks++;
+      continue;
+    }
+    try {
+      if (fs.existsSync(file) && fs.lstatSync(file).isFile()) {
+        fs.unlinkSync(file);
+        removed++;
+      }
+    } catch {}
+  }
+  return { removed, skippedSymlinks, dbFile: paths.stateDbFile };
+}
+
 /**
  * Opens the local SQLite state database, runs `fn(db, paths)`, and always closes the handle
  * so Windows file locks and temporary test directories release cleanly.
@@ -278,10 +315,14 @@ function hasLegacyFiles(paths) {
  */
 export function withStateDb(env, fn, { create = true, fallback = null } = {}) {
   const paths = resolveRuntimePaths(env);
+  if (isSymlinkPath(paths.stateDbFile)) {
+    return fallback;
+  }
   if (!create && !fs.existsSync(paths.stateDbFile) && !hasLegacyFiles(paths)) {
     return fallback;
   }
   fs.mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
+  if (isSymlinkPath(paths.stateDir)) return fallback;
   const existed = fs.existsSync(paths.stateDbFile);
   const db = new DatabaseSync(paths.stateDbFile, { timeout: DB_TIMEOUT_MS });
   try {

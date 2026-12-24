@@ -42,7 +42,7 @@ outfold config limits [--json]        # действующие лимиты и �
 outfold doctor [--json] [--export [file]]  # диагностика runtime, хуков, конфликтов и офлайн-экспорт
 outfold diag [file] [--json] [--no-share]  # офлайн-экспорт анонимизированной диагностики (.zip/.json; Android Share)
 outfold logs [on|off|status|clear]         # опциональный локальный журнал решений (выкл. по умолчанию)
-outfold rtk install                   # опционально: установка RTK dev build (SHA-256)
+outfold rtk install [--dev]           # опционально: установка RTK v1.x (Apache-2.0 rtk-oss, SHA-256; или --dev)
 outfold uninstall --yes               # полное удаление делегатов и runtime
 ```
 
@@ -80,7 +80,7 @@ outfold uninstall --yes               # полное удаление делег
 - **100% офлайн-рантайм:** никакой HTTP-телеметрии; текст выводов никогда не сохраняется в файлы статистики.
 
 <!-- outfold:categories:start -->
-## Категории сжатия (8 категорий · 68 по умолчанию + 3 опционально)
+## Категории сжатия (9 категорий · 69 по умолчанию + 5 опционально)
 
 | # | Категория | Правила | Уровень | Покрытие |
 | :-: | :--- | :-: | :-: | :--- |
@@ -92,6 +92,7 @@ outfold uninstall --yes               # полное удаление делег
 | 6 | `stacks_processes` | 4 | `smart` | Свёртка фреймворковых кадров Python/Node/JVM, очистка ps-обёрток, вынесение колонок ps -Af и серий --add-opens |
 | 7 | `binary_re` | 7 | `lossless` + `smart` | Нули/FF hexdump, ELF64, <.+0x..>, nop-следы (lossless) + сырые опкоды дизасма и javap -v (smart) |
 | 8 | `budgets` | 7 | `smart` | Адаптивная свёртка середины, гибридный детектор базлайн-аномалий, бюджет крупных diff (stat + ханки + raw-cache), обрезка >4KB строк/блобов и RLE однородных массивов |
+| 9 | `privacy` | 1+2 | `lossless` + `smart` | Редакция секретов и токенов в stdout (SHA-безопасно, без правки файлов) (+ опционально `cred-file-redact`, `prompt-injection-warn`) |
 <!-- outfold:categories:end -->
 
 ## Конфигурация (`schemaVersion: 1`)

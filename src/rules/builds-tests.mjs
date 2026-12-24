@@ -371,8 +371,16 @@ export function foldAptProgress(lines, rules) {
 }
 
 export function foldBuildProgress(lines, rules) {
-  // Matches ninja/cmake/meson `[12/150] Compiling ...`, cargo `   Compiling foo v1.0`, or `go: downloading mod v1.0`
-  const BUILD_RE = /^(?:\[\d+\/\d+\]\s+(?:Compiling|Building|Linking|Generating|Copying|Scanning)\s+.+|\s{2,}(?:Compiling|Downloading|Downloaded|Fresh|Checking)\s+\S+\s+v[\d.]+.*|go:\s+downloading\s+\S+\s+v\S+)$/;
+  // Matches:
+  // - ninja/cmake/meson `[12/150] Compiling ...`, `[ 42%] Building CXX object ...`, `-- Detecting ...`
+  // - cargo `   Compiling foo v1.0`, `go: downloading mod v1.0`
+  // - terraform/terragrunt `- Installing ...`, `aws_instance.web: Refreshing state...`
+  // - nix `copying/fetching/building '/nix/store/...'` & indented `/nix/store/<32>-...` derivation lists
+  // - flutter/dart pub dependency resolution chatter
+  const BUILD_RE =
+    /^(?:\[\d+\/\d+\]\s+(?:Compiling|Building|Linking|Generating|Copying|Scanning)\s+.+|\[\s*\d{1,3}%\]\s+(?:Building|Linking|Generating|Scanning|Built target|Consolidate compiler generated dependencies)\b.+|--\s+(?:Detecting|Check(?:ing)? for|Looking for|Found|Performing Test)\b.+|\s{2,}(?:Compiling|Downloading|Downloaded|Fresh|Checking)\s+\S+\s+v[\d.]+.*|go:\s+downloading\s+\S+\s+v\S+|-\s+(?:Finding|Installing|Installed|Reusing previous version|Using previously-installed)\s+.+|[A-Za-z0-9_.\-\[\]"]+:\s+(?:Refreshing state|Reading|Read complete after|Still creating|Still modifying|Still destroying)\.\.\..*|(?:copying|fetching|building)\s+'\/nix\/store\/[^']+'.*|unpacking source archive \/nix\/store\/.+|\s{2,}\/nix\/store\/[0-9a-z]{32}-.+|\s*[+>-]\s+[a-z][a-z0-9_]*\s+\d+\.\d+\.\d+.*)$/;
+  const XCODE_RE =
+    /^(?:(?:Compile(?:Swift|C|SwiftSources|AssetCatalog|Storyboard|XIB)|Ld|Process(?:InfoPlistFile|PCH|ProductPackaging)|Copy(?:SwiftLibs|PlistFile)|CpResource|Touch|WriteAuxiliaryFile|MkDir|CreateBuildDirectory|PhaseScriptExecution|CodeSign|Validate|RegisterExecutionPolicyException|SymLink|Libtool)\s+.+|\s{2,}(?:cd\s+\S+|export\s+[A-Z0-9_]+=\S*|\/Applications\/Xcode\.app\/\S+|builtin-\S+).*)$/;
   const ASSET_RE =
     /^(?:\s*asset\s+\S+\s+[\d.]+\s*[KMG]?i?B\s+\[(?:emitted|cached|immutable)|\S+\.[a-z0-9]{2,6}\s+[\d.]+\s*[kMG]?B\s*[│|]\s*gzip:\s*[\d.]+\s*[kMG]?B|[├└┌│]\s+[○●ƒλ]\s+\/\S+\s+[\d.]+\s*[kMG]?B(?:\s+[\d.]+\s*[kMG]?B)?\s*$)/;
   const out = [];
@@ -380,11 +388,24 @@ export function foldBuildProgress(lines, rules) {
     if (BUILD_RE.test(lines[i])) {
       let j = i;
       while (j < lines.length && BUILD_RE.test(lines[j])) j++;
-      if (j - i >= 6) {
+      if (j - i >= 5) {
         rules.add('build-progress');
         out.push(lines[i]);
         out.push(`  ... (${j - i - 2} build progress steps collapsed)`);
         out.push(lines[j - 1]);
+      } else {
+        for (let k = i; k < j; k++) out.push(lines[k]);
+      }
+      i = j;
+    } else if (XCODE_RE.test(lines[i])) {
+      let j = i;
+      while (j < lines.length && (XCODE_RE.test(lines[j]) || (lines[j].trim() === '' && j + 1 < lines.length && XCODE_RE.test(lines[j + 1])))) j++;
+      const nonEmpty = lines.slice(i, j).filter((l) => l.trim() !== '');
+      if (nonEmpty.length >= 4) {
+        rules.add('build-progress');
+        out.push(nonEmpty[0]);
+        out.push(`  ... (${nonEmpty.length - 2} Xcode build steps collapsed)`);
+        out.push(nonEmpty[nonEmpty.length - 1]);
       } else {
         for (let k = i; k < j; k++) out.push(lines[k]);
       }
@@ -937,6 +958,49 @@ export function foldCompilerDiagnostics(lines, rules) {
       }
     }
     pass1.push(lines[i++]);
+  }
+
+  // Pass 1b: gcc/clang verbose source-gutter + caret lines (`   42 | code` + `      | ^~~~`)
+  // When >=4 C/C++ diagnostic headers appear, keep the first error's gutter intact and strip
+  // redundant caret/pipe gutters from remaining diagnostics (never touching error/fatal/warning/note lines).
+  const GCC_DIAG_RE = /^[^:\s][^:]*:\d+(?::\d+)?:\s+(?:fatal\s+error|error|warning|note):\s+/;
+  const GCC_CODE_GUTTER_RE = /^\s*\d+\s*\|\s*/;
+  const GCC_CARET_GUTTER_RE = /^\s*\|\s*[\^~+\-\s]+$/;
+  let gccDiagCount = 0;
+  for (const l of pass1) if (GCC_DIAG_RE.test(l)) gccDiagCount++;
+  if (gccDiagCount >= 4) {
+    const cleaned = [];
+    let keptFirstErrorGutter = false;
+    let lastWasError = false;
+    for (let i = 0; i < pass1.length; ) {
+      const line = pass1[i];
+      if (GCC_DIAG_RE.test(line)) {
+        lastWasError = /:\s+(?:fatal\s+error|error):\s+/.test(line);
+        cleaned.push(line);
+        i++;
+        continue;
+      }
+      if (GCC_CODE_GUTTER_RE.test(line) && i + 1 < pass1.length && GCC_CARET_GUTTER_RE.test(pass1[i + 1])) {
+        if (lastWasError && !keptFirstErrorGutter) {
+          keptFirstErrorGutter = true;
+          cleaned.push(line, pass1[i + 1]);
+        } else {
+          rules.add('compiler-diag');
+          folded = true;
+        }
+        i += 2;
+        while (i < pass1.length && GCC_CARET_GUTTER_RE.test(pass1[i])) {
+          rules.add('compiler-diag');
+          folded = true;
+          i++;
+        }
+        continue;
+      }
+      cleaned.push(line);
+      i++;
+    }
+    pass1.length = 0;
+    pass1.push(...cleaned);
   }
 
   // Pass 2: rustc / cargo clippy repeated identical diagnostic blocks

@@ -40,12 +40,12 @@ export function keepsJsonBlocks(candidate, blocks) {
   return true;
 }
 
-export function enforcePostGuards(rawText, candidateText, { isDiff = false, mustStayValidJson = false, hadRules = false, allowDiffBudget = false } = {}) {
+export function enforcePostGuards(rawText, candidateText, { isDiff = false, mustStayValidJson = false, hadRules = false, allowDiffBudget = false, allowExpansion = false, allowJsonValueRedaction = false, allowDiffRedaction = false } = {}) {
   if (!hadRules || candidateText === rawText) {
     return { ok: false, text: rawText, reason: 'unchanged' };
   }
-  // Never expand output beyond original length
-  if (candidateText.length >= rawText.length) {
+  // Never expand output beyond original length (unless Privacy Shield explicitly redacted/warned)
+  if (!allowExpansion && candidateText.length >= rawText.length) {
     return { ok: false, text: rawText, reason: 'non-shrinking' };
   }
   // json-compact in either mode must preserve every token, including duplicate keys.
@@ -55,12 +55,12 @@ export function enforcePostGuards(rawText, candidateText, { isDiff = false, must
     } catch {
       return { ok: false, text: rawText, reason: 'json-broken' };
     }
-    if (stripJsonWhitespace(rawText) !== stripJsonWhitespace(candidateText)) {
+    if (!allowJsonValueRedaction && stripJsonWhitespace(rawText) !== stripJsonWhitespace(candidateText)) {
       return { ok: false, text: rawText, reason: 'json-mutated' };
     }
   }
-  // Unified diff hunks must remain byte-identical (unless diff-budget explicitly folded an oversized diff)
-  if (isDiff && !(allowDiffBudget && DIFF_PREVIEW_RE.test(candidateText))) {
+  // Unified diff hunks must remain byte-identical (unless diff-budget explicitly folded an oversized diff or Privacy Shield redacted a secret)
+  if (isDiff && !allowDiffRedaction && !(allowDiffBudget && DIFF_PREVIEW_RE.test(candidateText))) {
     const rawHunks = extractDiffHunks(rawText);
     if (rawHunks && extractDiffHunks(candidateText) !== rawHunks) {
       return { ok: false, text: rawText, reason: 'diff-hunk-mutated' };

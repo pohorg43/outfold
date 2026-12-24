@@ -233,8 +233,8 @@ function buildOmittedMiddleIndex(midLines, effLines, startLineOffset = 0) {
 // npm/pnpm/yarn `ERR!`, ISO/JSON/kv levels, Rust/TS/CS/MSB/Clang/GCC/CMake/Make/Ninja,
 // Gradle/JVM/Python/Node/C++ crashes & sanitizers, POSIX errno, network/K8s, non-zero exit codes).
 const OMITTED_ERROR_PATTERNS = [
-  /^\s*(?:[eE]:\s|[EF]\/[^\s:]{1,48}:|\[(?:E|e|ERR|ERROR|FATAL|CRIT|CRITICAL|FAIL|FAILED)\](?:\s|:|$)|(?:npm|pnpm|yarn)?\s*ERR!|(?:ERROR|FATAL|CRITICAL|SEVERE|PANIC|FAIL|FAILED|✖|✗|✘|--- FAIL:|not ok \d+)\b|(?:(?:\d{2}-\d{2}\s+)?(?:\d{2}:\d{2}:)?\d{2}\.\d{3}\s+(?:\d+\s+){0,2}[EFA](?:\/|\s)))/,
-  /(?:^|\s)(?:(?:\d{4}-\d{2}-\d{2}[T ])?(?:\d{2}:\d{2}:)?\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+(?:\|\s*)?\[?(?:ERROR|FATAL|CRITICAL|SEVERE|PANIC|ERR)\]?(?:\s|:)|(?:ERROR|FATAL|CRITICAL|SEVERE|PANIC):\s)/,
+  /^\s*(?:[eE]:\s|[EF]\/[^\s:]{1,48}:|\[(?:E|e|ERR|ERROR|FATAL|CRIT|CRITICAL|FAIL|FAILED)\](?:\s|:|$)|\[\s*FAILED\s*\]|(?:npm|pnpm|yarn)?\s*ERR!|(?:ERROR|FATAL|CRITICAL|SEVERE|PANIC|QFATAL|FAIL!|FAIL|FAILED|✖|✗|✘|--- FAIL:|not ok \d+)\b|(?:(?:\d{2}-\d{2}\s+)?(?:\d{2}:\d{2}:)?\d{2}\.\d{3}\s+(?:\d+\s+){0,2}[EFA](?:\/|\s)))/,
+  /(?:^|\s)(?:(?:\d{4}-\d{2}-\d{2}[T ])?(?:\d{2}:\d{2}:)?\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+(?:\|\s*)?\[?(?:ERROR|FATAL|CRITICAL|SEVERE|PANIC|ERR)\]?(?:\s|:)|(?:ERROR|FATAL|CRITICAL|SEVERE|PANIC|QFATAL):\s|:\d+:\s+Failure\b)/,
   /(?:^|\s)(?:level|lvl|severity)=(?:"|')?(?:error|err|fatal|critical|panic)(?:"|')?(?:\s|$)|"(?:level|severity)"\s*:\s*"(?:error|err|fatal|critical|panic)"/i,
   /(?:^|\s)(?:error(?:\[[A-Z0-9]+\])?:|error\s+(?:TS|CS|MSB|LNK|C)\d+:|fatal(?:\s+error)?:|ld:\s+error:|CMake Error\b|make(?:\[\d+\])?:\s+\*\*\*|ninja:\s+build stopped|BUILD FAILED|FAILURE:|Caused by:)/,
   /\b(?:undefined reference to|multiple definition of|unresolved external symbol|Cannot find module|Module not found|Failed to compile|Compilation failed)\b/,
@@ -689,8 +689,11 @@ function summarizeAndSurfaceOmitted(mid, start, { isTable, tableRows, anomalies,
         break;
       }
     }
+    // GoogleTest prints failure details 1-2 lines BEFORE `[  FAILED  ]`.
+    if (/\[\s*FAILED\s*\]/.test(mid[i] || '') && mid[i - 2]?.length <= 180) context(i - 2, '│');
     context(i - 1, '│');
     if (mid[i + 1]?.length <= 180) context(i + 1, '│');
+    if (mid[i + 2]?.length <= 180) context(i + 2, '│');
   }
   const secondary = (find, max, symbol, label) => {
     if (isTable || !max || used >= Math.min(room.chars, maxSurfaceChars) || shown.size >= room.lines) return;

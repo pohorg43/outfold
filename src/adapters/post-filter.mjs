@@ -41,9 +41,13 @@ export function filterText(host, tool, args, rawText, cmd, preserveJson = false)
     }, cfg);
     return null;
   }
-  const engine = createEngine(cfg, { homeDir: resolveHome(process.env), saveRaw: saveRawOutput, formatRecallLabel });
+  const engine = createEngine(cfg, {
+    homeDir: resolveHome(process.env),
+    saveRaw: (text, rc, meta) => saveRawOutput(text, rc, process.env, { cmd: meta?.cmd || cmd }),
+    formatRecallLabel
+  });
   const t0 = performance.now();
-  const res = engine.process(rawText, { cmd, preserveJson });
+  const res = engine.process(rawText, { cmd, tool: toolName, preserveJson });
   const durationMs = performance.now() - t0;
   recordDebugEvent({
     host, phase: 'post-tool', tool: toolName || 'unknown', mode: cfg.mode, cmd,

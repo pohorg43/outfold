@@ -95,10 +95,17 @@ export const piAdapter = {
     if (!delegateMatchesRuntime(src, runtimeDir, 'src', 'adapters', 'post-filter.mjs')) {
       issues.push('delegate points to stale runtime path (run `outfold init`)');
     }
-    const legacy = path.join(path.dirname(state.installDir), 'agy-optimizer');
+    const extDir = path.dirname(state.installDir);
+    const legacy = path.join(extDir, 'agy-optimizer');
     if (fs.existsSync(legacy)) {
       issues.push('conflict: legacy `agy-optimizer` extension is also present in Pi extensions dir');
     }
-    return { ok: issues.length === 0, issues };
+    if (fs.existsSync(extDir)) {
+      const hasStandaloneRtk = fs.readdirSync(extDir).some((n) => /^rtk(?:[-_.]|$)/i.test(n));
+      if (hasStandaloneRtk) {
+        issues.push('info: standalone `rtk` extension detected in Pi — outfold runs post-tool only, so pre-rewrite works in cascade');
+      }
+    }
+    return { ok: issues.every((i) => i.startsWith('warn:') || i.startsWith('info:')), issues };
   }
 };

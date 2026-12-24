@@ -14,7 +14,8 @@ import { DIFF_PREVIEW_RE, enforcePostGuards, keepsJsonBlocks } from './guards.mj
 import { createRuleGate, CATEGORIES, OPT_IN_RULES, ALL_RULES, CATEGORY_IDS, RULE_TO_CATEGORY } from './registry.mjs';
 import { detectAlreadyFiltered } from '../policy/foreign-filters.mjs';
 
-import { ANSI_RE, DIVIDER_RE, foldCarriageReturns, foldLongLine, trimTrailingHorizWs, collapsePaddingOutsideQuotes, collapseDotLeaders, foldLsLongListings, revealHiddenUnicode } from '../rules/terminal.mjs';
+import { ANSI_RE, DIVIDER_RE, collapseTerminalRedraws, foldCarriageReturns, foldLongLine, trimTrailingHorizWs, collapsePaddingOutsideQuotes, collapseDotLeaders, foldLsLongListings, revealHiddenUnicode } from '../rules/terminal.mjs';
+import { redactSecrets, redactCredentialFileMatches, detectHiddenPromptInjection } from '../rules/privacy.mjs';
 import { foldRepeatedDeepPathPrefix, foldRepeatedUrlPrefix, foldRepeatedSymbols, foldRepeatedLiterals, foldDelimitedTableDict, foldRepeatedLinePrefixes, foldGrepByFile, foldSameValueSuffixRuns, foldPathTree, foldDiffHeaders, foldSearchResults } from '../rules/paths-dicts.mjs';
 import { tryCompactJsonBlock, compactEmbeddedJsonBlocks, foldAsciiTables, foldSpaceTables, foldStructRecords, foldXmlTables, foldWebMarkdown } from '../rules/structured.mjs';
 import { foldPipSatisfied, dedupPythonWarnings, foldPytestPassed, foldGradleTasks, foldAptProgress, foldBuildProgress, foldDotnetMsbuild, foldDockerBuildkit, foldTestRunners, foldBlockProgress, foldCompilerDiagnostics } from '../rules/builds-tests.mjs';
@@ -106,7 +107,22 @@ export function createEngine(config = {}, deps = {}) {
       }
       return result;
     };
-    const unchanged = (reason = 'protected-input') => finish(rawText, reason);
+    const FILE_TOOL_RE = /^(?:read_file|view_file|edit_file|write_file|replace_file_content|multi_replace_file_content|read|edit|write|notebookedit)$/i;
+    const isFileTool = FILE_TOOL_RE.test(String(ctx.tool || ''));
+    const disCats = new Set(ctx.disabledCategories ?? config.categories?.disabled ?? []);
+    const disRules = new Set(ctx.disabledRules ?? config.rules?.disabled ?? []);
+    const privacyEnabled = !isFileTool && !disCats.has('privacy');
+    const doSecretRedact = privacyEnabled && config.privacy?.secrets !== false && allow('secret-redact');
+    const doCredFiles = privacyEnabled && !disRules.has('cred-file-redact') && (config.privacy?.credentialFiles === true || allow('cred-file-redact'));
+    const doPromptInj = privacyEnabled && !disRules.has('prompt-injection-warn') && (config.privacy?.promptInjection === true || allow('prompt-injection-warn'));
+
+    let privacyBaseText = rawText;
+    let privacyTouched = false;
+    const unchanged = (reason = 'protected-input') => (
+      privacyTouched && privacyBaseText !== rawText
+        ? finish(privacyBaseText, 'privacy-shield')
+        : finish(rawText, reason)
+    );
     if (mode === 'off') return unchanged('mode-off');
 
     // Code Mode protection: leave valid whole JSON byte-for-byte intact
@@ -128,7 +144,7 @@ export function createEngine(config = {}, deps = {}) {
       if (!rawInfo) {
         rawInfo = noopSaveRaw();
         if (ctx.persistRaw !== false && config.rawCache?.enabled !== false) {
-          try { rawInfo = saveRaw(rawText, config.rawCache) || rawInfo; } catch {}
+          try { rawInfo = saveRaw(rawText, config.rawCache, { cmd: ctx.cmd || '' }) || rawInfo; } catch {}
         }
       }
       rawPath = rawInfo.path || '';
@@ -179,7 +195,32 @@ export function createEngine(config = {}, deps = {}) {
       return lines;
     };
 
-    // Phase 2a: ANSI, opt-in hidden-unicode, \r progress
+    // Phase 2a: Pre-strip Privacy Shield, terminal redraws (ESC[K]/\b), ANSI, hidden-unicode, \r progress
+    if (doPromptInj) {
+      const pi = detectHiddenPromptInjection(text, rules);
+      if (pi.warned) {
+        text = pi.text;
+        privacyTouched = true;
+      }
+    }
+    if (doSecretRedact) {
+      const sr = redactSecrets(text, rules);
+      if (sr.count > 0) {
+        text = sr.text;
+        privacyTouched = true;
+      }
+    }
+    if (privacyTouched) privacyBaseText = text;
+
+    if (mode === 'smart' && allow('ansi') && allow('cr-progress') && (text.includes('\b') || /\x1b\[[012]?K/.test(text))) {
+      if (!classifyContent(text, ctx).hasDiffMarkers) {
+        const redrawn = collapseTerminalRedraws(text);
+        if (redrawn !== text) {
+          rules.add('cr-progress');
+          text = redrawn;
+        }
+      }
+    }
     if (allow('ansi')) {
       const noAnsi = text.replace(ANSI_RE, '');
       if (noAnsi.length !== text.length) {
@@ -222,7 +263,9 @@ export function createEngine(config = {}, deps = {}) {
       const candidate = body + (hadTrailingNewline ? '\n' : '');
       const guard = enforcePostGuards(rawText, candidate, {
         mustStayValidJson: pureJ.kind === 'json-compact',
-        hadRules: rules.size > 0
+        hadRules: rules.size > 0,
+        allowExpansion: privacyTouched,
+        allowJsonValueRedaction: privacyTouched
       });
       if (!guard.ok) return unchanged(guard.reason);
       return finish(guard.text, pureJ.kind === 'json-table' ? 'table-context' : 'protected-json');
@@ -305,7 +348,12 @@ export function createEngine(config = {}, deps = {}) {
         const merged = budgetLines(stitched.join('\n').split('\n'), { compound: true });
         let candidate = merged.join('\n');
         if (hadTrailingNewline && !candidate.endsWith('\n')) candidate += '\n';
-        const guard = enforcePostGuards(rawText, candidate, { isDiff: cls.hasDiffMarkers, hadRules: rules.size > 0 });
+        const guard = enforcePostGuards(rawText, candidate, {
+          isDiff: cls.hasDiffMarkers,
+          hadRules: rules.size > 0,
+          allowExpansion: privacyTouched,
+          allowDiffRedaction: privacyTouched
+        });
         if (guard.ok) return finish(guard.text, 'section-context');
         return unchanged(guard.reason);
       }
@@ -313,6 +361,15 @@ export function createEngine(config = {}, deps = {}) {
 
     const isDiff = cls.isDiff;
     if (isDiff && mode === 'lossless') return unchanged('diff-integrity');
+
+    if (!isDiff && doCredFiles) {
+      const cf = redactCredentialFileMatches(text, rules);
+      if (cf.count > 0) {
+        text = cf.text;
+        privacyTouched = true;
+        privacyBaseText = text;
+      }
+    }
 
     // Handle JSON records before path, literal or symbol dictionaries can rewrite them.
     let jsonBaseline;
@@ -343,7 +400,8 @@ export function createEngine(config = {}, deps = {}) {
       const preview = budgetLines(lines, { diff: true });
       if (!rules.has('diff-budget')) return unchanged('diff-integrity');
       const guard = enforcePostGuards(rawText, preview.join('\n'), {
-        isDiff: true, hadRules: true, allowDiffBudget: true
+        isDiff: true, hadRules: true, allowDiffBudget: true,
+        allowExpansion: privacyTouched, allowDiffRedaction: privacyTouched
       });
       return guard.ok ? finish(guard.text, 'diff-integrity') : unchanged(guard.reason);
     }
@@ -676,7 +734,12 @@ export function createEngine(config = {}, deps = {}) {
     if (hadTrailingNewline && !candidate.endsWith('\n')) candidate += '\n';
 
     // Phase 4: Post-guards
-    const guard = enforcePostGuards(rawText, candidate, { isDiff, hadRules: rules.size > 0 });
+    const guard = enforcePostGuards(rawText, candidate, {
+      isDiff,
+      hadRules: rules.size > 0,
+      allowExpansion: privacyTouched,
+      allowDiffRedaction: privacyTouched
+    });
     const saveCrossWindow = (finalText) => {
       if (
         allow('cross-output-dedup') &&

@@ -18,7 +18,7 @@ import { loadConfig } from '../config/loader.mjs';
 import { findExecutable } from '../adapters/runtime.mjs';
 import { createEngine, isBinaryBuffer } from './engine.mjs';
 import { classifyShellCommand, isStreamingCommand } from '../policy/shell-policy.mjs';
-import { findRtkBin, tryRtkRewrite } from '../integrations/rtk.mjs';
+import { findRtkBin, guardFalseGreenRtkOutput, tryRtkRewrite } from '../integrations/rtk.mjs';
 import { formatRecallLabel, hashLine, loadBaseline, loadRecentFingerprints, makeBaselineKey, makeRecentNamespace, recordDebugEvent, recordStatDetached, saveRawOutput, saveRecentFingerprints, updateBaseline } from '../storage/index.mjs';
 
 const BIN_SCRIPT = fileURLToPath(new URL('../../bin/outfold.mjs', import.meta.url));
@@ -169,7 +169,7 @@ export async function execFilteredCommand(command, {
   const baselineKey = makeBaselineKey({ cwd: process.cwd(), cmd, tool: 'shell' });
   const engine = createEngine(cfg, {
     homeDir: HOME,
-    saveRaw: (text, rc) => saveRawOutput(text, rc, env),
+    saveRaw: (text, rc, meta) => saveRawOutput(text, rc, env, { cmd: meta?.cmd || cmd }),
     formatRecallLabel,
     hashLine,
     loadRecentFingerprints: (ns) => loadRecentFingerprints(ns, env),
@@ -180,14 +180,17 @@ export async function execFilteredCommand(command, {
   const t0 = performance.now();
   const res = engine.process(rawText, { cmd, tool: 'shell', recentNs, baselineKey, exitCode: status });
   const durationMs = performance.now() - t0;
-  await writeOutput(res.text);
+  const guarded = usedRtk ? guardFalseGreenRtkOutput(res.text, status) : { text: res.text, guarded: false };
+  const finalText = guarded.text;
+  const finalRules = guarded.guarded ? [...res.rules, 'rtk-exit-guard'] : res.rules;
+  await writeOutput(finalText);
 
   recordDebugEvent({
     host, phase: 'exec', tool: 'shell', mode: cfg.mode, cmd,
     action: res.changed ? 'compressed' : 'unchanged',
     reason: res.reason, usedRtk: Boolean(usedRtk),
-    rawChars: res.rawChars, outChars: res.outChars, savedChars: res.savedChars,
-    rules: res.rules, durationMs, rawCache: res.rawCacheStatus, exitCode: status, rawText
+    rawChars: res.rawChars, outChars: finalText.length, savedChars: res.rawChars - finalText.length,
+    rules: finalRules, durationMs, rawCache: res.rawCacheStatus, exitCode: status, rawText
   }, cfg, env);
 
   recordStatDetached(
@@ -196,13 +199,13 @@ export async function execFilteredCommand(command, {
       mode: cfg.mode,
       tool: 'shell',
       rawChars: res.rawChars,
-      outChars: res.outChars,
-      savedChars: res.savedChars,
-      rules: res.rules,
+      outChars: finalText.length,
+      savedChars: res.rawChars - finalText.length,
+      rules: finalRules,
       usedRtk: Boolean(usedRtk),
       cmd,
       rawText,
-      cleanedText: res.text
+      cleanedText: finalText
     },
     env
   );
@@ -246,7 +249,7 @@ export async function filterStdin({ host = 'cli', mode = '', cmd = '', env = pro
   const rawText = rawBuf.toString('utf8');
   const engine = createEngine(cfg, {
     homeDir: HOME,
-    saveRaw: (text, rc) => saveRawOutput(text, rc, env),
+    saveRaw: (text, rc, meta) => saveRawOutput(text, rc, env, { cmd: meta?.cmd || cmd }),
     formatRecallLabel
   });
   const t0 = performance.now();

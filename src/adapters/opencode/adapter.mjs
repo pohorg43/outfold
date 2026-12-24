@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { IS_WIN, resolveHome } from '../../config/paths.mjs';
-import { delegateMatchesRuntime, findExecutable } from '../runtime.mjs';
+import { delegateMatchesRuntime, findExecutable, readJsoncSafe } from '../runtime.mjs';
 
 function buildOpenCodeDelegate(runtimeDir, version) {
   const postUrl = pathToFileURL(path.join(runtimeDir, 'src', 'adapters', 'post-filter.mjs')).href;
@@ -134,6 +134,34 @@ export const opencodeAdapter = {
         issues.push(`conflict: legacy \`${legacy}\` is also present in OpenCode plugins dir`);
       }
     }
-    return { ok: issues.length === 0, issues };
+    const configRoot = path.dirname(state.pluginsDir);
+    const pluginDirs = [state.pluginsDir, path.join(configRoot, 'plugin')];
+    let rtkPostDetected = false;
+    for (const dir of pluginDirs) {
+      if (!fs.existsSync(dir)) continue;
+      for (const name of fs.readdirSync(dir)) {
+        if (!/^rtk(?:[-_].+)?\.(?:ts|mts|js|mjs)$/i.test(name)) continue;
+        try {
+          const content = fs.readFileSync(path.join(dir, name), 'utf8');
+          if (/\b(?:execute\.after|tool\.execute\.after|opencode-after)\b/.test(content)) {
+            rtkPostDetected = true;
+          }
+        } catch {}
+      }
+    }
+    if (!rtkPostDetected) {
+      for (const cfgName of ['opencode.jsonc', 'opencode.json']) {
+        const cfgObj = readJsoncSafe(path.join(configRoot, cfgName));
+        const plugins = Array.isArray(cfgObj?.plugin) ? cfgObj.plugin : Array.isArray(cfgObj?.plugins) ? cfgObj.plugins : [];
+        if (plugins.some((p) => /(?:^|[/\\@])rtk[-_]after\b/i.test(String(p || '')))) {
+          rtkPostDetected = true;
+          break;
+        }
+      }
+    }
+    if (rtkPostDetected) {
+      issues.push('warn: standalone `rtk` post-tool hook detected in OpenCode — remove it to avoid double filtering with outfold');
+    }
+    return { ok: issues.every((i) => i.startsWith('warn:') || i.startsWith('info:')), issues };
   }
 };

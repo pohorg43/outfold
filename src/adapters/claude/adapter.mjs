@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolveHome, resolveRuntimePaths } from '../../config/paths.mjs';
-import { delegateMatchesRuntime, findExecutable, readJsonSafe, readJsonStrict, writeJsonPretty } from '../runtime.mjs';
+import { delegateMatchesRuntime, findExecutable, readJsonSafe, readJsonStrict, removeStandaloneRtkHooks, writeJsonPretty } from '../runtime.mjs';
 import { planHookRegistration } from '../hook-registration.mjs';
 
 const HOOK_MARKER = 'outfold-claude-hook';
@@ -163,5 +163,15 @@ export const claudeAdapter = {
       }
     }
     return { ok: issues.every((i) => i.startsWith('warn:') || i.startsWith('info:')), issues };
+  },
+
+  fixWarnings({ state }) {
+    const parsed = readJsonStrict(state.settingsFile);
+    if (!parsed.exists || parsed.error || !parsed.data?.hooks?.PreToolUse) return { fixed: 0, actions: [] };
+    const { groups, removed } = removeStandaloneRtkHooks(parsed.data.hooks.PreToolUse);
+    if (!removed) return { fixed: 0, actions: [] };
+    parsed.data.hooks.PreToolUse = groups;
+    writeJsonPretty(state.settingsFile, parsed.data);
+    return { fixed: removed, actions: [`removed ${removed} standalone rtk hook(s) from ${state.settingsFile}`] };
   }
 };

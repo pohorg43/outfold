@@ -1,8 +1,11 @@
+export { purgeStateDb, withStateDb } from './db.mjs';
+
 export {
   resolveRawCacheDir,
   getRawCacheStats,
   clearRawCache,
   containsSensitiveSecrets,
+  isSensitiveCommand,
   listRawCacheEntries,
   resolveRawCacheEntry,
   readRawCacheFile,

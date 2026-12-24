@@ -21,6 +21,22 @@ export const S = Object.freeze({
   red: `${ESC}1;31m`
 });
 
+export const BADGE = Object.freeze({
+  on: `${S.mintBold}on${S.reset}`,
+  off: `${S.dim}off${S.reset}`,
+  recommended: `${S.cyan}recommended${S.reset}`,
+  experimental: `${S.yellow}experimental${S.reset}`,
+  dev: `${S.yellow}dev${S.reset}`,
+  optIn: `${S.dim}opt-in${S.reset}`,
+  check: `${S.mintBold}✓${S.reset}`
+});
+
+function formatHint(hint) {
+  if (!hint) return '';
+  const text = String(hint);
+  return text.includes('\x1b[') ? `  ${text}${S.reset}` : `  ${S.dim}${text}${S.reset}`;
+}
+
 export function stripAnsi(str) {
   return String(str || '').replace(ANSI_STRIP_RE, '');
 }
@@ -161,7 +177,7 @@ export class TuiScreen {
         const focused = i === idx;
         const ptr = focused ? `${S.cyanBold}❯${S.reset}` : ' ';
         const lbl = focused ? `${S.cyanBold}${c.label}${S.reset}` : c.label;
-        const hint = c.hint ? `  ${S.dim}${c.hint}${S.reset}` : '';
+        const hint = formatHint(c.hint);
         lines.push(` ${ptr} ${lbl}${hint}`);
       }
       this.draw(lines.join('\n'));
@@ -191,7 +207,7 @@ export class TuiScreen {
         const ptr = focused ? `${S.cyanBold}❯${S.reset}` : ' ';
         const box = checked ? `${S.mintBold}●${S.reset}` : `${S.dim}○${S.reset}`;
         const lbl = focused ? `${S.cyanBold}${c.label}${S.reset}` : checked ? `${S.mint}${c.label}${S.reset}` : c.label;
-        const hint = c.hint ? `  ${S.dim}${c.hint}${S.reset}` : '';
+        const hint = formatHint(c.hint);
         lines.push(` ${ptr} ${box} ${lbl}${hint}`);
       }
       this.draw(lines.join('\n'));

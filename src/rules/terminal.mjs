@@ -64,6 +64,64 @@ export function foldLongLine(line, headLength, tailLength) {
 // A different task, a reset or an unrecognised frame may carry diagnostics.
 const PROGRESS_FRAME_RE = /^[ \t]*(?:(progress|downloading|uploading|(?:remote: )?(?:counting|compressing|receiving|writing) objects|(?:remote: )?resolving deltas):?[ \t]+)?(\d{1,2}|100)%(?:[ \t]+\((\d+)\/(\d+)\))?(,.*|[ \t]*)$/i;
 
+const CSI_ERASE_LINE_RE = /\x1b\[[012]?K/;
+
+/**
+ * Semantically resolves terminal redraw controls (`ESC[K` / `ESC[0K` / `ESC[1K` / `ESC[2K`,
+ * `\b` backspace, and `\r` combined with erase-in-line) BEFORE ANSI stripping so spinners
+ * and progress bars render their final visible text instead of concatenating frames.
+ */
+export function collapseTerminalRedraws(text) {
+  if (!text || (!text.includes('\b') && !CSI_ERASE_LINE_RE.test(text))) return text;
+  const normalized = text.replace(/\r\n/g, '\n');
+  let changed = false;
+  const lines = normalized.split('\n').map((line) => {
+    if (!line.includes('\b') && !CSI_ERASE_LINE_RE.test(line)) return line;
+    const buf = [];
+    let pos = 0;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '\x1b') {
+        ANSI_RE.lastIndex = i;
+        const m = ANSI_RE.exec(line);
+        if (m && m.index === i) {
+          const seq = m[0];
+          i += seq.length - 1;
+          if (seq === '\x1b[K' || seq === '\x1b[0K') {
+            buf.length = pos;
+            changed = true;
+          } else if (seq === '\x1b[2K') {
+            buf.length = 0;
+            pos = 0;
+            changed = true;
+          } else if (seq === '\x1b[1K') {
+            buf.splice(0, pos);
+            pos = 0;
+            changed = true;
+          }
+          continue;
+        }
+      }
+      if (ch === '\r') {
+        pos = 0;
+        changed = true;
+        continue;
+      }
+      if (ch === '\b') {
+        if (pos > 0) {
+          if (pos === buf.length) buf.pop();
+          pos--;
+        }
+        changed = true;
+        continue;
+      }
+      buf[pos++] = ch;
+    }
+    return buf.join('');
+  });
+  return changed ? lines.join('\n') : text;
+}
+
 export function foldCarriageReturns(text) {
   const normalized = text.replace(/\r\n/g, '\n');
   if (!normalized.includes('\r')) return normalized;

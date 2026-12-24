@@ -110,6 +110,7 @@ async function main() {
     cmdDebugLog,
     cmdDiagExport,
     cmdDoctor,
+    cmdDoctorFix,
     cmdInit,
     cmdUninstall,
     collectStatsReport,
@@ -132,7 +133,7 @@ async function main() {
       '',
       'Usage:',
       '  outfold                                    Open interactive TUI',
-      '  outfold init [--yes] [--dry-run] [--host] [--no-rtk]  Install/update runtime, hosts & optional RTK dev',
+      '  outfold init [--yes] [--dry-run] [--host] [--no-rtk]  Install/update runtime, hosts & optional RTK v1.x',
       '  outfold filter [--mode ...] [--cmd ...]    Filter stdin -> stdout',
       '  outfold run [--host cli] -- <program> <args...>   Pass arguments directly (no shell)',
       '  outfold run [--host cli] -- <shell-string>        Run one command string in a shell',
@@ -142,10 +143,10 @@ async function main() {
       '  outfold config export [file] [--patterns-only]  Export portable config/patterns JSON',
       '  outfold config import <file> [--replace] [--project]  Import global or .outfold.json preset',
       '  outfold stats [--json]                     Show lifetime totals, recent savings & cache status',
-      '  outfold doctor [--json] [--export [file]]  Check runtime, hooks, plugins & export diagnostics',
+      '  outfold doctor [--json] [--fix] [--export [file]]  Check runtime, fix hook conflicts & export diag',
       '  outfold diag [file] [--json] [--share|--no-share]  Export offline anonymized diagnostics bundle',
       '  outfold logs [on|off|status|clear] [--tail N] [--json]  Toggle or inspect local decision log',
-      '  outfold rtk [install|status]               Manage optional RTK integration',
+      '  outfold rtk [install [--dev] [--full]|status]  Manage optional RTK integration (default: stable v1.x oss)',
       '  outfold uninstall [--yes] [--dry-run]      Remove host delegates & shared runtime'
     ].join('\n'));
     return;
@@ -248,6 +249,16 @@ async function main() {
   }
 
   if (cmd === 'doctor') {
+    if (flag('--fix')) {
+      const fixRes = await cmdDoctorFix();
+      if (!flag('--json')) {
+        if (fixRes.fixed > 0) {
+          for (const a of fixRes.actions) console.log(`[FIX] ${a}`);
+        } else {
+          console.log('[OK] No auto-fixable hook conflicts found.');
+        }
+      }
+    }
     const doc = cmdDoctor();
     if (flag('--json')) {
       console.log(JSON.stringify(doc, null, 2));
@@ -268,17 +279,21 @@ async function main() {
 
   if (cmd === 'rtk') {
     const { findRtkBin, getRtkVersion } = await import('../src/integrations/rtk.mjs');
-    const sub = args[1] || 'status';
+    const sub = args[1] && !args[1].startsWith('-') ? args[1] : 'status';
     if (sub === 'install') {
-      const { installLatestRtkDev } = await import('../src/integrations/rtk-installer.mjs');
-      const res = await installLatestRtkDev({
+      const { installRtk } = await import('../src/integrations/rtk-installer.mjs');
+      const channel = flag('--dev') ? 'dev' : 'stable';
+      const edition = flag('--full') ? 'full' : 'oss';
+      const res = await installRtk({
+        channel,
+        edition,
         existingBin: findRtkBin(),
         onProgress: (stage) => {
           const p = formatRtkProgress(stage);
           console.error(`  ... ${p.message}${p.detail ? ` (${p.detail})` : ''}`);
         }
       });
-      console.log(`[OK] Installed RTK ${res.tag} (${res.versionBanner || 'verified'}) -> ${res.dest} (sha256=${res.sha256Verified})`);
+      console.log(`[OK] Installed RTK ${res.tag} (${res.channel}/${res.edition}, ${res.versionBanner || 'verified'}) -> ${res.dest} (sha256=${res.sha256Verified})`);
     } else {
       const bin = findRtkBin();
       console.log(bin ? `RTK: ${getRtkVersion(bin) || 'installed'} (${bin})` : 'RTK: not installed');
@@ -310,9 +325,9 @@ async function main() {
       const { findRtkBin } = await import('../src/integrations/rtk.mjs');
       if (!findRtkBin()) {
         try {
-          const { installLatestRtkDev } = await import('../src/integrations/rtk-installer.mjs');
-          const rtkRes = await installLatestRtkDev();
-          console.log(`  rtk     : installed ${rtkRes.tag} (${rtkRes.versionBanner || 'ok'}) -> ${rtkRes.dest}`);
+          const { installRtk } = await import('../src/integrations/rtk-installer.mjs');
+          const rtkRes = await installRtk({ channel: flag('--dev-rtk') ? 'dev' : 'stable' });
+          console.log(`  rtk     : installed ${rtkRes.tag} (${rtkRes.channel}/${rtkRes.edition}, ${rtkRes.versionBanner || 'ok'}) -> ${rtkRes.dest}`);
         } catch (err) {
           console.log(`  rtk     : skipped (${err?.message || 'offline'}); run \`outfold rtk install\` later`);
         }

@@ -20,11 +20,22 @@ import { stripLeadingEnv, splitTopLevelSegments } from '../policy/shell-policy.m
 // - `wc`               (`rtk wc` drops directory paths & total line)
 // - `curl`             (outfold `json-compact` / `json-table` preserves values & compresses better)
 const RTK_CANDIDATE_RE =
-  /^(?:(?:\.{1,2}[/\\]|[/\\]|(?:[A-Za-z]:[/\\]))?(?:[^\s/\\]+[/\\])*)?(?:ls|tree|git|gh|glab|gt|env|printenv|wget|docker|kubectl|oc|aws|psql|pnpm|npm|npx|yarn|bun|bunx|deno|pytest|cargo|go|golangci-lint|jest|vitest|playwright|ctest|dotnet|prisma|mypy|ruff|sqlfluff|eslint|prettier|tsc|ng|next|nix|gradlew|mvn|mvnd|mvnw|sbt|uv|pip|pip3|rspec|rubocop|rake)(?:\.exe|\.cmd|\.bat)?(?=\s|$)/i;
+  /^(?:(?:\.{1,2}[/\\]|[/\\]|(?:[A-Za-z]:[/\\]))?(?:[^\s/\\]+[/\\])*)?(?:(?:ls|tree|git|gh|glab|gt|printenv|wget|docker|kubectl|oc|aws|psql|pnpm|npm|npx|yarn|bun|bunx|deno|pytest|cargo|go|golangci-lint|jest|vitest|playwright|ctest|dotnet|prisma|mypy|ruff|sqlfluff|eslint|prettier|tsc|ng|next|nix|gradlew|mvn|mvnd|mvnw|sbt|uv|pip|pip3|rspec|rubocop|rake)(?:\.exe|\.cmd|\.bat)?(?=\s|$)|env(?:\.exe|\.cmd|\.bat)?$)/i;
 
-// Segments where `outfold` MUST own compression (never delegate to `rtk rewrite`)
+// Segments where `outfold` MUST own compression (never delegate to `rtk rewrite`):
+// - lossless local tools (`find`, `grep`/`rg`, `cat`/`head`/`tail`, `diff`, `wc`, `curl`, `git diff`, `git log -p`, `ls -l*`)
+// - machine-readable / structured flags where RTK either corrupts output or spawns for 0% passthrough
+//   (`cargo test -- --format json|junit`, `gh --json/--jq/--template`, `go test -bench`)
 const RTK_BYPASS_SEGMENT_RE =
-  /^(?:(?:\.{1,2}[/\\]|[/\\]|(?:[A-Za-z]:[/\\]))?(?:[^\s/\\]+[/\\])*)?(?:(?:find|grep|egrep|fgrep|rg|ast-grep|cat|head|tail|diff|wc|curl)(?:\.exe)?(?=\s|$)|git(?:\.exe)?\s+(?:(?:-[Cc]\s+\S+|-\S+)\s+)*(?:diff(?=\s|$)|log(?:\s+.*)?\s(?:-p\b|--patch\b))|ls(?:\.exe)?\s+(?:.*\s)?-[a-zA-Z]*l)/i;
+  /^(?:(?:\.{1,2}[/\\]|[/\\]|(?:[A-Za-z]:[/\\]))?(?:[^\s/\\]+[/\\])*)?(?:(?:find|grep|egrep|fgrep|rg|ast-grep|cat|head|tail|diff|wc|curl)(?:\.exe)?(?=\s|$)|git(?:\.exe)?\s+(?:(?:-[Cc]\s+\S+|-\S+)\s+)*(?:diff(?=\s|$)|log(?:\s+.*)?\s(?:-p\b|--patch\b))|ls(?:\.exe)?\s+(?:.*\s)?-[a-zA-Z]*l|cargo(?:\.exe)?\s+(?:.*\s)?test\b.*--\s+.*--format(?:=|\s+)(?:json|junit)\b|gh(?:\.exe)?\s+.*(?:--json(?:=|\s|$)|--jq(?:=|\s|$)|--template(?:=|\s|$)|(?:^|\s)-[qt](?:\s|$))|go(?:\.exe)?\s+test\b.*(?:^|\s)-bench(?:=|\s|$|\S))/i;
+
+// Positional / line-oriented pipe consumers: rewriting the upstream producer with RTK
+// alters columns/headers before the consumer sees them (e.g. `git log | awk ...`, `docker ps | cut ...`).
+const PIPE_CONSUMER_RE =
+  /^(?:(?:\.{1,2}[/\\]|[/\\]|(?:[A-Za-z]:[/\\]))?(?:[^\s/\\]+[/\\])*)?(?:sed|awk|gawk|mawk|cut|jq|yq|sort|uniq|tr|xargs|column)(?:\.exe)?(?=\s|$)/i;
+
+const ERROR_SIGNAL_RE =
+  /\b(?:error|err|fail(?:ed|ure|ing|s)?|panic(?:ked)?|exception|traceback|fatal|killed|segfault|abort(?:ed)?|exit(?:ed)?\s+(?:code|status)|not found|permission denied|denied|syntaxerror|typeerror|referenceerror|assertion|cannot|could not|unable to|missing|invalid|broken|timeout|timed out)\b|✗|✘|❌|ERR!|\bFAIL\b/i;
 
 export function findRtkBin(env = process.env) {
   const override = envValue(env, 'RTK_BIN');
@@ -96,8 +107,55 @@ export function readRtkSummary(rtkBin) {
   }
 }
 
+export function parseRtkVersion(banner) {
+  const m = String(banner || '').trim().match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return null;
+  return { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), raw: m[0] };
+}
+
+export function hasTopLevelPipeToConsumer(cmd) {
+  const text = String(cmd || '');
+  let quote = '';
+  let paren = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < text.length) i++;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') paren++;
+    else if (ch === ')' && paren > 0) paren--;
+    if (paren === 0 && ch === '|') {
+      if (text[i + 1] === '|') {
+        i++;
+        continue;
+      }
+      const rest = text.slice(i + (text[i + 1] === '&' ? 2 : 1)).trim();
+      const firstSeg = splitTopLevelSegments(rest)[0] || '';
+      if (firstSeg && PIPE_CONSUMER_RE.test(stripLeadingEnv(firstSeg))) return true;
+    }
+  }
+  return false;
+}
+
+export function guardFalseGreenRtkOutput(text, exitCode) {
+  const code = Number(exitCode);
+  if (!Number.isFinite(code) || code === 0) return { text, guarded: false };
+  const body = String(text || '');
+  if (body.trim() && ERROR_SIGNAL_RE.test(body)) return { text: body, guarded: false };
+  const note = `[outfold] command exited ${code} (RTK summary may have omitted error details)`;
+  if (!body) return { text: `${note}\n`, guarded: true };
+  return { text: body.endsWith('\n') ? `${body}${note}\n` : `${body}\n${note}`, guarded: true };
+}
+
 export function shouldDelegateToRtk(cmd) {
   if (!cmd) return false;
+  if (hasTopLevelPipeToConsumer(cmd)) return false;
   const segs = splitTopLevelSegments(cmd);
   if (!segs.length) return false;
   if (segs.some((s) => RTK_BYPASS_SEGMENT_RE.test(stripLeadingEnv(s)))) return false;

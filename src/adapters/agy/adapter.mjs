@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolveHome } from '../../config/paths.mjs';
-import { delegateMatchesRuntime, findExecutable, readJsonSafe, tryExecQuiet, writeJsonPretty } from '../runtime.mjs';
+import { delegateMatchesRuntime, findExecutable, readJsonSafe, tryExecQuiet, tryExecQuietAsync, writeJsonPretty } from '../runtime.mjs';
 
 function buildAgyHookDelegate(runtimeDir) {
   const runnerUrl = pathToFileURL(path.join(runtimeDir, 'src', 'core', 'runner.mjs')).href;
@@ -109,7 +109,7 @@ export const agyAdapter = {
     };
   },
 
-  install({ runtimeDir, version, state, dryRun = false }) {
+  install({ runtimeDir, version, state, dryRun = false, deferActivation = false }) {
     const dst = state.installDir;
     const files = [
       path.join(dst, 'plugin.json'),
@@ -157,23 +157,34 @@ export const agyAdapter = {
     });
     fs.writeFileSync(path.join(dst, 'scripts', 'hook.mjs'), buildAgyHookDelegate(runtimeDir), { mode: 0o755 });
 
-    if (state.bin) {
+    if (state.bin && !deferActivation) {
       tryExecQuiet(state.bin, ['plugin', 'validate', dst]);
       tryExecQuiet(state.bin, ['plugin', 'enable', 'outfold']);
     }
     return { actions: files.map((target) => ({ op: 'write', target })) };
   },
 
-  uninstall({ state, dryRun = false }) {
+  async activateAsync(state) {
+    if (!state?.bin) return;
+    await tryExecQuietAsync(state.bin, ['plugin', 'validate', state.installDir]);
+    await tryExecQuietAsync(state.bin, ['plugin', 'enable', 'outfold']);
+  },
+
+  uninstall({ state, dryRun = false, deferDeactivation = false }) {
     const actions = [];
     if (fs.existsSync(state.installDir)) {
       actions.push({ op: 'remove', target: state.installDir });
       if (!dryRun) {
-        if (state.bin) tryExecQuiet(state.bin, ['plugin', 'disable', 'outfold']);
+        if (state.bin && !deferDeactivation) tryExecQuiet(state.bin, ['plugin', 'disable', 'outfold']);
         fs.rmSync(state.installDir, { recursive: true, force: true });
       }
     }
     return { actions };
+  },
+
+  async deactivateAsync(state) {
+    if (!state?.bin) return;
+    await tryExecQuietAsync(state.bin, ['plugin', 'disable', 'outfold']);
   },
 
   doctor({ state, runtimeDir }) {
@@ -210,5 +221,15 @@ export const agyAdapter = {
       }
     }
     return { ok: issues.length === 0, issues };
+  },
+
+  async fixWarningsAsync({ state }) {
+    const pluginsDir = path.dirname(state.installDir);
+    const rtkHooks = path.join(pluginsDir, 'rtk', 'hooks.json');
+    if (!state.bin || !fs.existsSync(rtkHooks)) return { fixed: 0, actions: [] };
+    const raw = fs.readFileSync(rtkHooks, 'utf8');
+    if (!(/\bPreToolUse\b/.test(raw) && /\brun_command\b/.test(raw))) return { fixed: 0, actions: [] };
+    const ok = await tryExecQuietAsync(state.bin, ['plugin', 'disable', 'rtk']);
+    return ok ? { fixed: 1, actions: ['disabled standalone `rtk` plugin in Antigravity'] } : { fixed: 0, actions: [] };
   }
 };

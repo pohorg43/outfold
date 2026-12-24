@@ -83,6 +83,16 @@ export const CATEGORIES = Object.freeze([
       ru: 'Адаптивная свёртка середины, гибридный детектор базлайн-аномалий, бюджет крупных diff (stat + ханки + raw-cache), обрезка >4KB строк/блобов и RLE однородных массивов',
       en: 'Adaptive middle-folding, hybrid baseline novelty anomalies, oversized diff budget (stat + hunks + raw-cache), >4KB single-line/blob trimming, and homogeneous array RLE'
     }
+  },
+  {
+    id: 'privacy',
+    tier: 'mixed',
+    rules: ['secret-redact', 'cred-file-redact', 'prompt-injection-warn'],
+    title: { ru: 'Защита приватности (Privacy Shield)', en: 'Privacy Shield' },
+    desc: {
+      ru: 'Редакция секретов и токенов в stdout (SHA-безопасно, без правки файлов)',
+      en: 'Stdout-curated SHA-safe secret redaction (skips file read/edit tools)'
+    }
   }
 ]);
 
@@ -95,6 +105,26 @@ export const OPT_IN_RULES = Object.freeze([
     desc: {
       ru: 'Удаляет BOM и подсвечивает невидимые zero-width/bidi-символы (защита от prompt injection)',
       en: 'Strips BOM and surfaces zero-width/bidi control characters (prompt-injection defense)'
+    }
+  },
+  {
+    id: 'cred-file-redact',
+    category: 'privacy',
+    tier: 'smart',
+    title: { ru: 'Редакция credential-файлов в grep/rg', en: 'Credential-file redaction in grep/rg' },
+    desc: {
+      ru: 'Маскирует содержимое совпадений из .env, .pem, .key, id_rsa, .npmrc, .tfstate (не трогает src/secrets/)',
+      en: 'Redacts grep/rg match values from .env, .pem, .key, id_rsa, .npmrc, .tfstate (keeps src/secrets/ intact)'
+    }
+  },
+  {
+    id: 'prompt-injection-warn',
+    category: 'privacy',
+    tier: 'lossless',
+    title: { ru: 'Предупреждение о prompt injection', en: 'Hidden prompt-injection warning' },
+    desc: {
+      ru: 'До очистки разметки проверяет скрытые HTML-комментарии и display:none на попытки override-инструкций',
+      en: 'Pre-strip heuristic warning for instruction-override payloads inside HTML comments or hidden markup'
     }
   },
   {

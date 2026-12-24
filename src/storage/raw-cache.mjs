@@ -10,6 +10,9 @@ import zlib from 'node:zlib';
 import { resolveCustomPath, resolveRuntimePaths } from '../config/paths.mjs';
 import { cleanAbandoned, tryLock } from './dir-lock.mjs';
 import { DEFAULT_CONFIG } from '../config/schema.mjs';
+import { containsSensitiveSecrets, isSensitiveCommand } from '../rules/privacy.mjs';
+
+export { containsSensitiveSecrets, isSensitiveCommand };
 
 const CACHE_NAME = /^r[0-9a-f]{12}\.(?:zst|txt)$/;
 const MiB = 1024 * 1024;
@@ -203,36 +206,6 @@ function pruneCacheDir(entries, current, staged, { maxFiles, maxBytes, ttlHours 
   return true;
 }
 
-const SECRET_PATTERNS = [
-  /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----/,
-  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/,
-  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
-  /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b/,
-  /\bAKIA[0-9A-Z]{16}\b/,
-  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
-  /\b\d{8,10}:[A-Za-z0-9_-]{35}\b/,
-  /Authorization:\s*Bearer\s+[A-Za-z0-9._~+/=-]{20,}/i
-];
-
-const SECRET_ASSIGN_RE =
-  /(?:^|\n)\s*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|API_KEY|PASSWORD|PASSWD|PRIVATE_KEY)[A-Z0-9_]*\s*=\s*['"]?([^\s'"#]{12,})/g;
-
-const PLACEHOLDER_RE = /(?:YOUR_|EXAMPLE|DUMMY|TEST_|<|\$\{|\*\*\*|xxxx)/i;
-
-export function containsSensitiveSecrets(text) {
-  if (!text || text.length < 16) return false;
-  for (const re of SECRET_PATTERNS) {
-    if (re.test(text)) return true;
-  }
-  SECRET_ASSIGN_RE.lastIndex = 0;
-  let m;
-  while ((m = SECRET_ASSIGN_RE.exec(text)) !== null) {
-    const val = m[1] || '';
-    if (!PLACEHOLDER_RE.test(val)) return true;
-  }
-  return false;
-}
-
 export function listRawCacheEntries(rawCacheCfg = {}, env = process.env) {
   return cacheEntries(resolveRawCacheDir(rawCacheCfg, env)).map(({ id, path, st }) => ({
     id, path, bytes: st.size, mtimeMs: st.mtimeMs
@@ -405,11 +378,16 @@ function publish(file, data, digest, limits) {
   } finally { unlock?.(); }
 }
 
-export function saveRawOutput(rawText, rawCacheCfg = {}, env = process.env) {
+export function saveRawOutput(rawText, rawCacheCfg = {}, env = process.env, { cmd = '' } = {}) {
   const empty = { path: '', id: '', truncated: false, savedBytes: 0, totalBytes: 0 };
   if (rawCacheCfg?.enabled === false) return empty;
-  if (rawCacheCfg?.skipSecrets !== false && containsSensitiveSecrets(rawText)) {
-    return { ...empty, totalBytes: Buffer.byteLength(rawText, 'utf8'), skippedReason: 'secret' };
+  if (rawCacheCfg?.skipSecrets !== false) {
+    if (cmd && isSensitiveCommand(cmd)) {
+      return { ...empty, totalBytes: Buffer.byteLength(rawText, 'utf8'), skippedReason: 'secret-cmd' };
+    }
+    if (containsSensitiveSecrets(rawText)) {
+      return { ...empty, totalBytes: Buffer.byteLength(rawText, 'utf8'), skippedReason: 'secret' };
+    }
   }
   try {
     const defaults = DEFAULT_CONFIG.rawCache;
@@ -444,7 +422,10 @@ export function saveRawOutput(rawText, rawCacheCfg = {}, env = process.env) {
       compressed: true
     };
     return Object.defineProperty(info, 'isAvailable', { value: available.bind(null, file, compressed.length, identity) });
-  } catch {
+  } catch (err) {
+    if (err && (err.code === 'EACCES' || err.code === 'EROFS' || err.code === 'EPERM')) {
+      return { ...empty, totalBytes: Buffer.byteLength(rawText, 'utf8'), skippedReason: 'unwritable' };
+    }
     return empty;
   }
 }
@@ -452,6 +433,12 @@ export function saveRawOutput(rawText, rawCacheCfg = {}, env = process.env) {
 export function formatRecallLabel(info) {
   if (info?.skippedReason === 'secret') {
     return 'raw cache skipped (sensitive pattern detected)';
+  }
+  if (info?.skippedReason === 'secret-cmd') {
+    return 'raw cache skipped (sensitive command)';
+  }
+  if (info?.skippedReason === 'unwritable') {
+    return 'raw cache unavailable (sandbox/read-only path)';
   }
   if (!info?.path) return '';
   const ref = (info.compressed || info.path.endsWith('.zst')) && info.id ? `outfold get ${info.id}` : info.path;

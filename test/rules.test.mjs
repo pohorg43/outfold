@@ -7,16 +7,16 @@ import { normalizeConfig } from '../src/config/schema.mjs';
 test('Rule modules, category gating, and ReDoS performance guard', async (t) => {
   const mk = (patch = {}) => createEngine(normalizeConfig({ rawCache: { enabled: false }, ...patch }), { homeDir: '/home/dev' });
 
-  await t.test('registry exposes 8 categories and 68 default + 3 opt-in rules', () => {
-    assert.equal(CATEGORIES.length, 8);
-    assert.equal(DEFAULT_RULE_COUNT, 68);
-    assert.equal(OPT_IN_RULES.length, 3);
+  await t.test('registry exposes 9 categories and 69 default + 5 opt-in rules', () => {
+    assert.equal(CATEGORIES.length, 9);
+    assert.equal(DEFAULT_RULE_COUNT, 69);
+    assert.equal(OPT_IN_RULES.length, 5);
     assert.deepEqual(
       OPT_IN_RULES.map((r) => r.id),
-      ['hidden-unicode', 'numeric-template', 'cross-output-dedup']
+      ['hidden-unicode', 'cred-file-redact', 'prompt-injection-warn', 'numeric-template', 'cross-output-dedup']
     );
-    assert.equal(OPT_IN_RULES[1].experimental, true);
-    assert.equal(OPT_IN_RULES[2].experimental, true);
+    assert.equal(OPT_IN_RULES[3].experimental, true);
+    assert.equal(OPT_IN_RULES[4].experimental, true);
   });
 
   await t.test('terminal + opt-in hidden-unicode gating works cleanly', () => {

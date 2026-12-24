@@ -1,7 +1,9 @@
 /**
- * Cross-platform installer/updater for the latest `rtk-ai/rtk` dev prerelease (`dev-*`).
+ * Cross-platform installer/updater for `rtk-ai/rtk` releases.
  *
- * - Zero external dependencies (Node >= 18 built-in `fetch`, `node:crypto`, `tar` / PowerShell `Expand-Archive`).
+ * - Defaults to the latest stable `v1.x` Apache-2.0 (`rtk-oss`) binary, with fallback to `rtk-*`
+ *   and opt-in `--dev` (`dev-*` prereleases) or `--full` (BUSL engine edition).
+ * - Zero external dependencies (Node >= 24 built-in `fetch`, `node:crypto`, `tar` / PowerShell `Expand-Archive`).
  * - Verifies SHA-256 against release `checksums.txt` before installing.
  * - Smoke-tests the extracted binary (`rtk --version`) before replacing the target.
  * - Installs into user-writable `~/.local/bin` (or updates an existing user-writable `rtk` in-place) —
@@ -15,52 +17,95 @@ import os from 'node:os';
 import path from 'node:path';
 import { HOME, IS_WIN } from '../config/paths.mjs';
 
-export const RTK_RELEASES_API = 'https://api.github.com/repos/rtk-ai/rtk/releases?per_page=20';
+export const RTK_LATEST_RELEASE_API = 'https://api.github.com/repos/rtk-ai/rtk/releases/latest';
+export const RTK_RELEASES_API = 'https://api.github.com/repos/rtk-ai/rtk/releases?per_page=40';
+export const RTK_COMPATIBLE_MAJOR = 1;
 
-export function resolveRtkAssetNames(platform = process.platform, arch = process.arch) {
+function expandEditionNames(targets, edition = 'oss') {
+  const out = [];
+  for (const t of targets) {
+    const ossName = `rtk-oss-${t}`;
+    const fullName = `rtk-${t}`;
+    if (edition === 'full') out.push(fullName, ossName);
+    else out.push(ossName, fullName);
+  }
+  return out;
+}
+
+export function resolveRtkAssetNames(platform = process.platform, arch = process.arch, { edition = 'oss' } = {}) {
   if (platform === 'linux' || platform === 'android') {
     if (arch === 'arm64') {
-      return ['rtk-aarch64-unknown-linux-musl.tar.gz', 'rtk-aarch64-unknown-linux-gnu.tar.gz'];
+      return expandEditionNames(['aarch64-unknown-linux-musl.tar.gz', 'aarch64-unknown-linux-gnu.tar.gz'], edition);
     }
     if (arch === 'x64') {
-      return ['rtk-x86_64-unknown-linux-musl.tar.gz', 'rtk-x86_64-unknown-linux-gnu.tar.gz'];
+      return expandEditionNames(['x86_64-unknown-linux-musl.tar.gz', 'x86_64-unknown-linux-gnu.tar.gz'], edition);
     }
   }
   if (platform === 'darwin') {
-    if (arch === 'arm64') return ['rtk-aarch64-apple-darwin.tar.gz'];
-    if (arch === 'x64') return ['rtk-x86_64-apple-darwin.tar.gz'];
+    if (arch === 'arm64') return expandEditionNames(['aarch64-apple-darwin.tar.gz'], edition);
+    if (arch === 'x64') return expandEditionNames(['x86_64-apple-darwin.tar.gz'], edition);
   }
   if (platform === 'win32') {
-    if (arch === 'arm64') return ['rtk-aarch64-pc-windows-msvc.zip', 'rtk-x86_64-pc-windows-msvc.zip'];
-    if (arch === 'x64') return ['rtk-x86_64-pc-windows-msvc.zip'];
+    if (arch === 'arm64') return expandEditionNames(['aarch64-pc-windows-msvc.zip', 'x86_64-pc-windows-msvc.zip'], edition);
+    if (arch === 'x64') return expandEditionNames(['x86_64-pc-windows-msvc.zip'], edition);
   }
   return [];
 }
 
-export function selectLatestDevRelease(releases, assetNames) {
-  if (!Array.isArray(releases) || !assetNames.length) return null;
-  const nonDraft = releases.filter((r) => r && !r.draft && Array.isArray(r.assets));
-  const ordered = [
-    ...nonDraft.filter((r) => r.prerelease && /^dev-/i.test(String(r.tag_name || ''))),
-    ...nonDraft.filter((r) => !(r.prerelease && /^dev-/i.test(String(r.tag_name || ''))))
-  ];
-  for (const rel of ordered) {
-    for (const wanted of assetNames) {
-      const asset = rel.assets.find((a) => a && a.name === wanted && a.browser_download_url);
-      if (asset) {
-        const checksumAsset = rel.assets.find((a) => a && a.name === 'checksums.txt' && a.browser_download_url) || null;
-        return {
-          tag: String(rel.tag_name || ''),
-          publishedAt: String(rel.published_at || ''),
-          prerelease: Boolean(rel.prerelease),
-          assetName: asset.name,
-          downloadUrl: asset.browser_download_url,
-          checksumsUrl: checksumAsset ? checksumAsset.browser_download_url : ''
-        };
-      }
+function matchReleaseAsset(rel, assetNames) {
+  if (!rel || rel.draft || !Array.isArray(rel.assets)) return null;
+  for (const wanted of assetNames) {
+    const asset = rel.assets.find((a) => a && a.name === wanted && a.browser_download_url);
+    if (asset) {
+      const checksumAsset = rel.assets.find((a) => a && a.name === 'checksums.txt' && a.browser_download_url) || null;
+      return {
+        tag: String(rel.tag_name || ''),
+        publishedAt: String(rel.published_at || ''),
+        prerelease: Boolean(rel.prerelease),
+        edition: /^rtk-oss-/i.test(asset.name) ? 'oss' : 'full',
+        assetName: asset.name,
+        downloadUrl: asset.browser_download_url,
+        checksumsUrl: checksumAsset ? checksumAsset.browser_download_url : ''
+      };
     }
   }
   return null;
+}
+
+export function isCompatibleStableTag(tag, major = RTK_COMPATIBLE_MAJOR) {
+  const m = String(tag || '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)/i);
+  return Boolean(m && Number(m[1]) === major);
+}
+
+export function selectRtkRelease(releases, assetNames, { channel = 'stable', major = RTK_COMPATIBLE_MAJOR } = {}) {
+  if (!Array.isArray(releases) || !assetNames.length) return null;
+  const nonDraft = releases.filter((r) => r && !r.draft && Array.isArray(r.assets));
+  let ordered;
+  if (channel === 'dev') {
+    ordered = [
+      ...nonDraft.filter((r) => r.prerelease && /^dev-/i.test(String(r.tag_name || ''))),
+      ...nonDraft.filter((r) => !r.prerelease && isCompatibleStableTag(r.tag_name, major)),
+      ...nonDraft.filter((r) => !(r.prerelease && /^dev-/i.test(String(r.tag_name || ''))) && !isCompatibleStableTag(r.tag_name, major))
+    ];
+  } else {
+    // Prefer latest stable within the tested major (v1.x); never auto-jump to untested v2+.
+    const stableMajor = nonDraft.filter((r) => !r.prerelease && isCompatibleStableTag(r.tag_name, major));
+    const stableOlder = nonDraft.filter((r) => {
+      if (r.prerelease) return false;
+      const m = String(r.tag_name || '').trim().match(/^v?(\d+)\./i);
+      return Boolean(m && Number(m[1]) < major);
+    });
+    ordered = [...stableMajor, ...stableOlder];
+  }
+  for (const rel of ordered) {
+    const hit = matchReleaseAsset(rel, assetNames);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+export function selectLatestDevRelease(releases, assetNames) {
+  return selectRtkRelease(releases, assetNames, { channel: 'dev' });
 }
 
 export function parseChecksumForAsset(checksumsText, assetName) {
@@ -173,14 +218,18 @@ async function fetchWithTimeout(url, fetchImpl, headers, timeoutMs) {
   }
 }
 
-export async function fetchLatestRtkDevRelease({
+export async function fetchLatestRtkRelease({
+  channel = 'stable',
+  edition = 'oss',
+  major = RTK_COMPATIBLE_MAJOR,
   platform = process.platform,
   arch = process.arch,
-  apiUrl = RTK_RELEASES_API,
+  apiUrl = '',
+  latestApiUrl = RTK_LATEST_RELEASE_API,
   fetchImpl = globalThis.fetch,
   timeoutMs = 15000
 } = {}) {
-  const assetNames = resolveRtkAssetNames(platform, arch);
+  const assetNames = resolveRtkAssetNames(platform, arch, { edition });
   if (!assetNames.length) {
     throw new Error(`No prebuilt RTK binary available for ${platform}/${arch}`);
   }
@@ -191,28 +240,60 @@ export async function fetchLatestRtkDevRelease({
   if (process.env.GITHUB_TOKEN) {
     headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
   }
-  const res = await fetchWithTimeout(apiUrl, fetchImpl, headers, timeoutMs);
-  const releases = await res.json();
-  const selected = selectLatestDevRelease(releases, assetNames);
-  if (!selected) {
-    throw new Error(`No matching RTK dev release asset (${assetNames.join(' / ')}) found`);
+
+  // For stable channel, `/releases/latest` avoids pagination starvation when many `dev-*` prereleases exist.
+  if (channel === 'stable' && !apiUrl && latestApiUrl) {
+    try {
+      const latestRes = await fetchWithTimeout(latestApiUrl, fetchImpl, headers, timeoutMs);
+      const latestRel = await latestRes.json();
+      if (latestRel && !latestRel.prerelease && isCompatibleStableTag(latestRel.tag_name, major)) {
+        const hit = matchReleaseAsset(latestRel, assetNames);
+        if (hit) return { ...hit, channel: 'stable' };
+      }
+    } catch {}
   }
-  return selected;
+
+  const listUrl = apiUrl || RTK_RELEASES_API;
+  const res = await fetchWithTimeout(listUrl, fetchImpl, headers, timeoutMs);
+  const releases = await res.json();
+  const selected = selectRtkRelease(releases, assetNames, { channel, major });
+  if (!selected) {
+    throw new Error(`No matching RTK ${channel} release asset (${assetNames.join(' / ')}) found`);
+  }
+  return { ...selected, channel };
 }
 
-export async function installLatestRtkDev({
+export async function fetchLatestRtkDevRelease(opts = {}) {
+  return fetchLatestRtkRelease({ ...opts, channel: 'dev' });
+}
+
+export async function installRtk({
+  channel = 'stable',
+  edition = 'oss',
+  major = RTK_COMPATIBLE_MAJOR,
   existingBin = null,
   targetPath = null,
   platform = process.platform,
   arch = process.arch,
-  apiUrl = RTK_RELEASES_API,
+  apiUrl = '',
+  latestApiUrl = RTK_LATEST_RELEASE_API,
   fetchImpl = globalThis.fetch,
   timeoutMs = 30000,
   onProgress = null
 } = {}) {
   const log = typeof onProgress === 'function' ? onProgress : () => {};
   log('fetching');
-  const rel = await fetchLatestRtkDevRelease({ platform, arch, apiUrl, fetchImpl, timeoutMs: Math.min(timeoutMs, 15000) });
+  const rel = await fetchLatestRtkRelease({
+    channel,
+    edition,
+    major,
+    platform,
+    arch,
+    apiUrl,
+    latestApiUrl,
+    fetchImpl,
+    timeoutMs: Math.min(timeoutMs, 15000)
+  });
   log(`release:${rel.tag}:${rel.assetName}`);
 
   log('downloading');
@@ -285,6 +366,8 @@ export async function installLatestRtkDev({
 
     return {
       tag: rel.tag,
+      channel: rel.channel,
+      edition: rel.edition,
       assetName: rel.assetName,
       dest,
       versionBanner,
@@ -296,4 +379,8 @@ export async function installLatestRtkDev({
       fs.rmSync(tmpDir, { recursive: true, force: true });
     } catch {}
   }
+}
+
+export async function installLatestRtkDev(opts = {}) {
+  return installRtk({ ...opts, channel: 'dev' });
 }

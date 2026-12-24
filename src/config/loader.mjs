@@ -100,6 +100,15 @@ function resolveConfig({ host = '', cwd = process.cwd(), env = process.env, conf
   const dbgEn = parseBool(env.OUTFOLD_DEBUG_LOG);
   if (dbgEn !== undefined) cfg.debugLog.enabled = dbgEn;
 
+  const privEn = parseBool(env.OUTFOLD_PRIVACY);
+  if (privEn === false) {
+    cfg.privacy.secrets = false;
+    cfg.privacy.credentialFiles = false;
+    cfg.privacy.promptInjection = false;
+  } else if (privEn === true) {
+    cfg.privacy.secrets = true;
+  }
+
   const rtkEn = parseBool(env.OUTFOLD_RTK);
   if (rtkEn !== undefined) {
     cfg.integrations.rtk.enabled = rtkEn;

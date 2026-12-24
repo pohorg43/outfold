@@ -38,6 +38,11 @@ export const DEFAULT_CONFIG = Object.freeze({
     ttlHours: 24,
     dir: ''
   },
+  privacy: {
+    secrets: true,
+    credentialFiles: false,
+    promptInjection: false
+  },
   debugLog: {
     enabled: false,
     maxKb: 512
@@ -143,6 +148,11 @@ export function normalizeConfig(raw = {}, hostId = '') {
       singleMaxMb: clampInt(merged.rawCache?.singleMaxMb, DEFAULT_CONFIG.rawCache.singleMaxMb, 1, 512),
       ttlHours: clampInt(merged.rawCache?.ttlHours, DEFAULT_CONFIG.rawCache.ttlHours, 0, 720),
       dir: typeof merged.rawCache?.dir === 'string' ? merged.rawCache.dir.trim() : ''
+    },
+    privacy: {
+      secrets: merged.privacy?.secrets !== false,
+      credentialFiles: merged.privacy?.credentialFiles === true,
+      promptInjection: merged.privacy?.promptInjection === true
     },
     debugLog: {
       enabled: merged.debugLog?.enabled === true,

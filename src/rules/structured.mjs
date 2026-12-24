@@ -45,6 +45,94 @@ function compactJsonSmart(obj, depth = 0) {
   );
 }
 
+function isPlainRecord(v) {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function isFlatTablePrimitive(v) {
+  if (v === null || v === undefined) return true;
+  if (typeof v === 'object') return false;
+  if (typeof v === 'string' && (v.length > 400 || v.includes('\n') || v.includes('\t'))) return false;
+  return true;
+}
+
+/**
+ * Losslessly flattens homogeneous arrays of objects with uniform shallow nested plain objects
+ * (up to depth 2, e.g. `author: { login, id }` -> `author.login`, `author.id`, inspired by jsonpack)
+ * so `gh`, `aws`, `kubectl`, and REST API JSON payloads convert cleanly to TSV tables.
+ */
+function flattenHomogeneousObjectArray(arr) {
+  if (!Array.isArray(arr) || arr.length < 6) return null;
+  let sawNestedObject = false;
+  const topKinds = new Map(); // key -> 'prim' | 'obj'
+  const objCounts = new Map();
+
+  for (const item of arr) {
+    if (!isPlainRecord(item)) return null;
+    for (const [k, v] of Object.entries(item)) {
+      if (v === null || v === undefined) continue;
+      if (isPlainRecord(v)) {
+        const subKeys = Object.keys(v);
+        if (subKeys.length === 0 || subKeys.length > 6) return null;
+        if (topKinds.get(k) === 'prim') return null;
+        topKinds.set(k, 'obj');
+        objCounts.set(k, (objCounts.get(k) || 0) + 1);
+        sawNestedObject = true;
+      } else if (isFlatTablePrimitive(v)) {
+        if (topKinds.get(k) === 'obj') return null;
+        topKinds.set(k, 'prim');
+      } else {
+        return null;
+      }
+    }
+  }
+  if (!sawNestedObject) return null;
+  // Require every nested object column to be dense (>=60% of rows); sparse nested fields
+  // are better represented as `+{"meta":...}` by formatUnifiedObjectArray.
+  const minNestedRows = Math.ceil(arr.length * 0.6);
+  for (const count of objCounts.values()) {
+    if (count < minNestedRows) return null;
+  }
+
+  const flatRows = [];
+  const keyOrder = [];
+  const keySet = new Set();
+
+  const flattenInto = (obj, prefix, depth, target) => {
+    for (const [k, v] of Object.entries(obj)) {
+      const fullKey = prefix ? `${prefix}.${k}` : k;
+      if (v !== null && v !== undefined && isPlainRecord(v)) {
+        if (depth >= 2) return false;
+        const subKeys = Object.keys(v);
+        if (subKeys.length === 0 || subKeys.length > 6) return false;
+        if (!flattenInto(v, fullKey, depth + 1, target)) return false;
+      } else {
+        if (!isFlatTablePrimitive(v)) return false;
+        if (Object.hasOwn(target, fullKey)) return false; // dotted key collision
+        target[fullKey] = v;
+        if (!keySet.has(fullKey)) {
+          keySet.add(fullKey);
+          keyOrder.push(fullKey);
+          if (keyOrder.length > 24) return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  for (const item of arr) {
+    const row = {};
+    if (!flattenInto(item, '', 0, row)) return null;
+    flatRows.push(row);
+  }
+  if (keyOrder.length < 2) return null;
+  const minKeysPerRow = Math.ceil(keyOrder.length * 0.65);
+  for (const row of flatRows) {
+    if (Object.keys(row).length < minKeysPerRow) return null;
+  }
+  return { rows: flatRows, keys: keyOrder };
+}
+
 function isHomogeneousFlatArray(arr) {
   if (!Array.isArray(arr) || arr.length < 6) return null;
   const keyOrder = [];
@@ -299,21 +387,29 @@ function tryFormatJsonAsTable(parsed, baselineLen) {
     if (tbl.length < baselineLen * 0.85) return tbl;
     return null;
   }
+  const topFlat = flattenHomogeneousObjectArray(parsed);
+  if (topFlat) {
+    const tbl = formatArrayAsTable(topFlat.rows, topFlat.keys, 'JSON array');
+    if (tbl.length < baselineLen * 0.85) return tbl;
+  }
   const topUnified = formatUnifiedObjectArray(parsed, 'JSON array', { baselineLen, minRows: 6 });
   if (topUnified) return topUnified;
 
   if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
     const entries = Object.entries(parsed);
-    const arrayFields = entries.filter(([, v]) => isHomogeneousFlatArray(v));
+    const arrayFields = entries.filter(([, v]) => isHomogeneousFlatArray(v) || flattenHomogeneousObjectArray(v));
     if (arrayFields.length === 1) {
       const [arrKey, arrVal] = arrayFields[0];
-      const keys = isHomogeneousFlatArray(arrVal);
+      const flatKeys = isHomogeneousFlatArray(arrVal);
+      const nestedFlat = flatKeys ? null : flattenHomogeneousObjectArray(arrVal);
       const meta = {};
       for (const [k, v] of entries) {
         if (k !== arrKey) meta[k] = v;
       }
       const metaStr = Object.keys(meta).length ? JSON.stringify(meta) + '\n' : '';
-      const tbl = metaStr + formatArrayAsTable(arrVal, keys, `JSON.${arrKey}`);
+      const tbl = metaStr + (flatKeys
+        ? formatArrayAsTable(arrVal, flatKeys, `JSON.${arrKey}`)
+        : formatArrayAsTable(nestedFlat.rows, nestedFlat.keys, `JSON.${arrKey}`));
       if (tbl.length < baselineLen * 0.85) return tbl;
     }
 
@@ -730,6 +826,12 @@ export function foldAsciiTables(lines, rules, mode = 'smart') {
           const dataRows = rows.slice(1);
           out.push(`[Table: ${dataRows.length} rows | columns: ${headers.join('\t')}]`);
           for (const r of dataRows) out.push(r.join('\t'));
+          // Drop redundant trailing SQL row-count footer (`12 rows in set (0.01 sec)` / `(12 rows)`)
+          // immediately below the converted table when the count matches (preserves multi-statement tables).
+          if (j < lines.length) {
+            const fm = lines[j].match(/^\s*\(?(\d+)\s+rows?(?:\s+in\s+set)?(?:\s*\(\d+\.\d+\s*sec\))?\)?\s*$/i);
+            if (fm && Number(fm[1]) === dataRows.length) j++;
+          }
           rules.add('ascii-table');
           changed = true;
           usedSmartTsv = true;

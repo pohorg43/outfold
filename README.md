@@ -44,7 +44,7 @@ outfold config limits [--json]        # effective limits and sources for the CLI
 outfold doctor [--json] [--export [file]]  # verify runtime, hooks, conflicts & export offline diagnostics
 outfold diag [file] [--json] [--no-share]  # export anonymized offline diagnostics (.zip/.json; Android share)
 outfold logs [on|off|status|clear]         # optional local anonymized decision log (off by default)
-outfold rtk install                   # optional: install SHA-256 verified RTK dev build
+outfold rtk install [--dev]           # optional: install SHA-256 verified RTK v1.x (Apache-2.0 rtk-oss; or --dev)
 outfold uninstall --yes               # remove all host delegates & shared runtime
 ```
 
@@ -82,7 +82,7 @@ During normal use, outfold checks up to 64 names at a time for abandoned tempora
 - **100% Offline Runtime:** zero HTTP telemetry; raw output text is never persisted to stats files.
 
 <!-- outfold:categories:start -->
-## Compression Categories (8 Categories · 68 Default + 3 Opt-in)
+## Compression Categories (9 Categories · 69 Default + 5 Opt-in)
 
 | # | Category | Rules | Tier | Coverage |
 | :-: | :--- | :-: | :-: | :--- |
@@ -94,6 +94,7 @@ During normal use, outfold checks up to 64 names at a time for abandoned tempora
 | 6 | `stacks_processes` | 4 | `smart` | Python/Node/JVM vendor frame folding, ps wrapper cleanup, ps -Af column hoisting, and --add-opens bursts |
 | 7 | `binary_re` | 7 | `lossless` + `smart` | All-00/FF hexdump, ELF64 zeros, <.+0x..>, nop sleds (lossless) + raw disasm opcodes & javap -v (smart) |
 | 8 | `budgets` | 7 | `smart` | Adaptive middle-folding, hybrid baseline novelty anomalies, oversized diff budget (stat + hunks + raw-cache), >4KB single-line/blob trimming, and homogeneous array RLE |
+| 9 | `privacy` | 1+2 | `lossless` + `smart` | Stdout-curated SHA-safe secret redaction (skips file read/edit tools) (+ opt-in `cred-file-redact`, `prompt-injection-warn`) |
 <!-- outfold:categories:end -->
 
 ## Configuration (`schemaVersion: 1`)
