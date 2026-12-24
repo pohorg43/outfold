@@ -239,8 +239,11 @@ async function main() {
     console.log('     Anonymized: no raw command outputs, secrets, usernames, or CLI arguments.');
     if (res.share?.shared) {
       console.log(`[OK] ${res.share.message}`);
-    } else if (res.share?.message && (flag('--share') || res.share.attempted)) {
+    } else if (res.share?.message && (flag('--share') || res.share.attempted || res.share.reason === 'external-apps-disabled')) {
       console.log(`[!!] Share skipped: ${res.share.message}`);
+      if (res.share.reason === 'external-apps-disabled') {
+        console.log('     Run `outfold` (TUI -> Diagnostics -> Export) to auto-enable & reload, or run `termux-reload-settings` after editing.');
+      }
     }
     return;
   }

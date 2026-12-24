@@ -16,7 +16,7 @@ import { CATEGORIES, OPT_IN_RULES, countActiveRules } from '../core/registry.mjs
 import { findRtkBin, getRtkVersion, readRtkSummary, tryRtkRewrite } from '../integrations/rtk.mjs';
 import { installLatestRtkDev } from '../integrations/rtk-installer.mjs';
 import { clearDebugLog, clearRawCache, getDebugLogStats, getRawCacheStats, readDebugEvents, readLowSavingsCandidates, readRecentRows, readTotals } from '../storage/index.mjs';
-import { exportDiagnosticsBundle, isAndroidTermux, shareFileOnAndroidAsync } from './diag-export.mjs';
+import { enableTermuxExternalApps, exportDiagnosticsBundle, isAndroidTermux, shareFileOnAndroidAsync } from './diag-export.mjs';
 import { renderPanel, renderTable, S, termWidth, TuiScreen } from './tui.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -710,6 +710,37 @@ export async function runInteractiveTui(env = process.env) {
                 return exported;
               }
             });
+            let termuxNotice = '';
+            if (res.share?.reason === 'external-apps-disabled') {
+              const enablePick = await tui.select({
+                headerFn: renderDashboard,
+                prompt: 'Enable allow-external-apps = true for Android share?',
+                choices: [
+                  { value: 'enable', label: 'Enable, reload Termux & share now' },
+                  { value: 'skip', label: 'Skip' }
+                ]
+              });
+              if (enablePick === 'enable') {
+                const retry = await tui.withSpinner({
+                  headerFn: renderDashboard,
+                  title: 'Enabling Android Share',
+                  message: 'Updating ~/.termux/termux.properties & reloading Termux…',
+                  task: async (update) => {
+                    const en = enableTermuxExternalApps({ env });
+                    if (!en.ok) return { en, share: res.share };
+                    // Give Termux a brief moment to apply reloaded settings before broadcasting open intent.
+                    await new Promise((r) => setTimeout(r, 250));
+                    update('Opening Android share menu…', path.basename(res.outFile));
+                    const share = await shareFileOnAndroidAsync(res.outFile, { env });
+                    return { en, share };
+                  }
+                });
+                termuxNotice = retry.en.ok
+                  ? `${S.mintBold}✓ ${retry.en.message}${S.reset}`
+                  : `${S.red}! ${retry.en.message}${S.reset}`;
+                res.share = retry.share;
+              }
+            }
             const body = [
               `${S.mintBold}✓ Saved offline diagnostics bundle:${S.reset}`,
               `  ${res.outFile}`,
@@ -717,6 +748,7 @@ export async function runInteractiveTui(env = process.env) {
               '',
               `${S.dim}Privacy: 100% offline, anonymized (no raw outputs, secrets, usernames, or CLI args).${S.reset}`
             ];
+            if (termuxNotice) body.push(termuxNotice);
             if (res.share?.attempted || res.share?.message) {
               body.push(res.share.shared
                 ? `${S.mintBold}✓ ${res.share.message}${S.reset}`

@@ -9,8 +9,11 @@ import { cmdDebugLog, cmdDiagExport, collectStatsReport, formatDebugLogLines, fo
 import {
   anonymizeStatRow,
   createZipBuffer,
+  enableTermuxExternalApps,
   isAndroidTermux,
+  isTermuxExternalAppsAllowed,
   redactPath,
+  resolveAndroidDefaultExportDir,
   shareFileOnAndroid,
   shareFileOnAndroidAsync
 } from '../src/cli/diag-export.mjs';
@@ -197,7 +200,7 @@ test('Offline diagnostics export: valid ZIP/JSON, strict anonymization, and Andr
     assert.equal(resZip.share.attempted, false);
 
     const files = extractZipEntries(fs.readFileSync(zipOut));
-    assert.ok(files.has('README.txt'));
+    assert.equal(files.has('README.txt'), false);
     assert.ok(files.has('report.json'));
     assert.ok(files.has('stats-anonymized.jsonl'));
     for (const content of files.values()) {
@@ -225,25 +228,60 @@ test('Offline diagnostics export: valid ZIP/JSON, strict anonymization, and Andr
     assert.match(cliStdout, /\[OK\] Exported offline diagnostics \(zip,/);
     assert.ok(fs.existsSync(cliOut));
 
-    // Android share hook detection + mock termux-open (preferred) and termux-share (fallback)
+    // Android share hook detection + allow-external-apps guard + external-0 default dir + termux-open/termux-share
     assert.equal(isAndroidTermux({ TERMUX_VERSION: '0.118.1' }), true);
     if (process.platform !== 'win32') {
+      const termuxHome = path.join(tmp, 'termux-home');
+      const termuxCfgDir = path.join(termuxHome, '.termux');
+      const extStorageDir = path.join(tmp, 'android-ext-files');
+      fs.mkdirSync(termuxCfgDir, { recursive: true });
+      fs.mkdirSync(path.join(termuxHome, 'storage'), { recursive: true });
+      fs.mkdirSync(extStorageDir, { recursive: true });
+      fs.symlinkSync(extStorageDir, path.join(termuxHome, 'storage', 'external-0'));
+
       const nodeStub = (logFile) =>
         `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(logFile)}, process.argv.slice(2).join('\\n') + '\\n');\n`;
       const fakeOpenDir = path.join(tmp, 'fake-open-bin');
       const openLog = path.join(tmp, 'open-args.txt');
       fs.mkdirSync(fakeOpenDir, { recursive: true });
       fs.writeFileSync(path.join(fakeOpenDir, 'termux-open'), nodeStub(openLog), { mode: 0o755 });
-      const openRes = shareFileOnAndroid(zipOut, {
-        env: { ...env, TERMUX_VERSION: '0.118.1', PATH: fakeOpenDir }
-      });
+
+      const androidEnvBase = { ...env, HOME: termuxHome, TERMUX_VERSION: '0.118.1', PATH: fakeOpenDir };
+      assert.equal(resolveAndroidDefaultExportDir(androidEnvBase), fs.realpathSync(extStorageDir));
+
+      // Default export on Android goes to storage/external-0 when available
+      const defaultAndroidRes = cmdDiagExport({ share: false, env: androidEnvBase, cwd: tmp });
+      assert.equal(path.dirname(defaultAndroidRes.outFile), fs.realpathSync(extStorageDir));
+      assert.ok(fs.existsSync(defaultAndroidRes.outFile));
+
+      // Blocked when allow-external-apps = true is commented out / missing
+      fs.writeFileSync(path.join(termuxCfgDir, 'termux.properties'), 'bell-character=ignore\n# allow-external-apps = true\n');
+      assert.equal(isTermuxExternalAppsAllowed(androidEnvBase), false);
+      const blockedRes = shareFileOnAndroid(zipOut, { env: androidEnvBase });
+      assert.equal(blockedRes.attempted, false);
+      assert.equal(blockedRes.shared, false);
+      assert.equal(blockedRes.reason, 'external-apps-disabled');
+      assert.match(blockedRes.message, /allow-external-apps = true/);
+      assert.equal(fs.existsSync(openLog), false);
+
+      // Auto-enable helper uncomments allow-external-apps = true, keeps other settings, and reloads Termux
+      const reloadLog = path.join(tmp, 'reload-called.txt');
+      fs.writeFileSync(path.join(fakeOpenDir, 'termux-reload-settings'), nodeStub(reloadLog), { mode: 0o755 });
+      const enabled = enableTermuxExternalApps({ env: androidEnvBase });
+      assert.equal(enabled.ok, true);
+      assert.equal(enabled.reloaded, true);
+      assert.equal(fs.existsSync(reloadLog), true);
+      const propsAfter = fs.readFileSync(path.join(termuxCfgDir, 'termux.properties'), 'utf8');
+      assert.match(propsAfter, /^bell-character=ignore$/m);
+      assert.match(propsAfter, /^allow-external-apps = true$/m);
+      assert.equal(isTermuxExternalAppsAllowed(androidEnvBase), true);
+
+      const openRes = shareFileOnAndroid(zipOut, { env: androidEnvBase });
       assert.equal(openRes.shared, true);
       assert.equal(openRes.method, 'termux-open');
       assert.deepEqual(fs.readFileSync(openLog, 'utf8').trim().split('\n'), ['--send', '--chooser', '--content-type', 'application/zip', zipOut]);
 
-      const asyncRes = await shareFileOnAndroidAsync(zipOut, {
-        env: { ...env, TERMUX_VERSION: '0.118.1', PATH: fakeOpenDir }
-      });
+      const asyncRes = await shareFileOnAndroidAsync(zipOut, { env: androidEnvBase });
       assert.equal(asyncRes.shared, true);
       assert.equal(asyncRes.method, 'termux-open');
 
@@ -252,7 +290,7 @@ test('Offline diagnostics export: valid ZIP/JSON, strict anonymization, and Andr
       fs.mkdirSync(fakeShareDir, { recursive: true });
       fs.writeFileSync(path.join(fakeShareDir, 'termux-share'), nodeStub(shareLog), { mode: 0o755 });
       const shareRes = shareFileOnAndroid(zipOut, {
-        env: { ...env, TERMUX_VERSION: '0.118.1', PATH: fakeShareDir }
+        env: { ...androidEnvBase, PATH: fakeShareDir }
       });
       assert.equal(shareRes.shared, true);
       assert.equal(shareRes.method, 'termux-share');
@@ -397,8 +435,8 @@ test('Optional detailed decision log: off by default, anonymized shape, CLI togg
     const exp = cmdDiagExport({ outFile: zipPath, share: false, env, cwd: tmp });
     assert.equal(exp.debugEvents, 3);
     const extracted = extractZipEntries(fs.readFileSync(zipPath));
+    assert.equal(extracted.has('README.txt'), false);
     assert.ok(extracted.has('debug-anonymized.jsonl'));
-    assert.match(extracted.get('README.txt'), /debug-anonymized\.jsonl/);
     for (const content of extracted.values()) {
       assert.equal(content.includes('SUPER_SECRET_PASS'), false);
       assert.equal(content.includes('Ivanov'), false);

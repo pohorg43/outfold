@@ -113,6 +113,69 @@ export function isAndroidTermux(env = process.env) {
   return Boolean(env.ANDROID_ROOT && String(env.PREFIX || '').includes('com.termux'));
 }
 
+export function isTermuxExternalAppsAllowed(env = process.env) {
+  try {
+    const propsFile = path.join(resolveHome(env), '.termux', 'termux.properties');
+    if (!fs.existsSync(propsFile)) return false;
+    const text = fs.readFileSync(propsFile, 'utf8');
+    return /^\s*allow-external-apps\s*=\s*true\s*(?:#.*)?$/im.test(text);
+  } catch {
+    return false;
+  }
+}
+
+export function enableTermuxExternalApps({ env = process.env, timeoutMs = 4000 } = {}) {
+  const propsFile = path.join(resolveHome(env), '.termux', 'termux.properties');
+  try {
+    fs.mkdirSync(path.dirname(propsFile), { recursive: true, mode: 0o700 });
+    let content = fs.existsSync(propsFile) ? fs.readFileSync(propsFile, 'utf8') : '';
+    const lineRe = /^[ \t]*#?[ \t]*allow-external-apps[ \t]*=[ \t]*(?:true|false)[ \t]*(?:#.*)?$/im;
+    if (!/^\s*allow-external-apps\s*=\s*true\s*(?:#.*)?$/im.test(content)) {
+      if (lineRe.test(content)) {
+        content = content.replace(lineRe, 'allow-external-apps = true');
+      } else {
+        const sep = content && !content.endsWith('\n') ? '\n' : '';
+        content = `${content}${sep}allow-external-apps = true\n`;
+      }
+      fs.writeFileSync(propsFile, content, 'utf8');
+    }
+    const reloadBin = findExecutable(['termux-reload-settings'], [], env);
+    let reloaded = false;
+    if (reloadBin) {
+      const res = spawnSync(reloadBin, [], { stdio: 'ignore', timeout: timeoutMs, windowsHide: true, env });
+      reloaded = !res.error && res.status === 0;
+    }
+    return {
+      ok: true,
+      reloaded,
+      propsFile,
+      message: reloaded
+        ? 'Enabled allow-external-apps = true & reloaded Termux.'
+        : 'Enabled allow-external-apps = true (run `termux-reload-settings` if needed).'
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reloaded: false,
+      propsFile,
+      message: err?.message || 'Failed to update ~/.termux/termux.properties.'
+    };
+  }
+}
+
+export function resolveAndroidDefaultExportDir(env = process.env) {
+  if (!isAndroidTermux(env)) return '';
+  const candidate = path.join(resolveHome(env), 'storage', 'external-0');
+  try {
+    const real = fs.realpathSync(candidate);
+    if (fs.statSync(real).isDirectory()) {
+      fs.accessSync(real, fs.constants.W_OK);
+      return real;
+    }
+  } catch {}
+  return '';
+}
+
 export function redactPath(value, homeDir = '') {
   let out = String(value || '');
   if (!out) return out;
@@ -279,6 +342,14 @@ function resolveAndroidShareCommand(filePath, env = process.env) {
   const mime = ext === '.zip' ? 'application/zip' : ext === '.json' ? 'application/json' : 'application/octet-stream';
   const openBin = findExecutable(['termux-open'], [], env);
   if (openBin) {
+    if (!isTermuxExternalAppsAllowed(env)) {
+      return {
+        blocked: true,
+        reason: 'external-apps-disabled',
+        method: 'termux-open',
+        message: 'Requires allow-external-apps = true in ~/.termux/termux.properties.'
+      };
+    }
     return {
       bin: openBin,
       method: 'termux-open',
@@ -314,6 +385,9 @@ export function shareFileOnAndroid(filePath, { env = process.env, timeoutMs = 40
   if (!spec) {
     return { attempted: false, shared: false, method: 'termux-open', message: '`termux-open` / `termux-share` not found (share the file manually).' };
   }
+  if (spec.blocked) {
+    return { attempted: false, shared: false, reason: spec.reason || 'blocked', method: spec.method, message: spec.message };
+  }
   try {
     const res = spawnSync(spec.bin, spec.args, {
       stdio: 'ignore',
@@ -337,6 +411,9 @@ export function shareFileOnAndroidAsync(filePath, { env = process.env, timeoutMs
   const spec = resolveAndroidShareCommand(filePath, env);
   if (!spec) {
     return Promise.resolve({ attempted: false, shared: false, method: 'termux-open', message: '`termux-open` / `termux-share` not found (share the file manually).' });
+  }
+  if (spec.blocked) {
+    return Promise.resolve({ attempted: false, shared: false, reason: spec.reason || 'blocked', method: spec.method, message: spec.message });
   }
   return new Promise((resolve) => {
     let settled = false;
@@ -384,9 +461,10 @@ export function exportDiagnosticsBundle({
   const { report, rows, debugEvents } = buildDiagnosticsPayload({ statsReport, doctorReport, maxRows, env, now });
   const chosenFormat = format || (outFile && path.extname(outFile).toLowerCase() === '.json' ? 'json' : 'zip');
   const ext = chosenFormat === 'json' ? '.json' : '.zip';
+  const defaultDir = (!outFile && resolveAndroidDefaultExportDir(env)) || cwd;
   const target = outFile
     ? path.resolve(cwd, outFile)
-    : path.resolve(cwd, `outfold-diag-${timestampSlug(now)}${ext}`);
+    : path.resolve(defaultDir, `outfold-diag-${timestampSlug(now)}${ext}`);
 
   fs.mkdirSync(path.dirname(target), { recursive: true });
   let bytes = 0;
@@ -396,26 +474,8 @@ export function exportDiagnosticsBundle({
     fs.writeFileSync(target, payload, { encoding: 'utf8', mode: 0o600 });
     bytes = Buffer.byteLength(payload, 'utf8');
   } else {
-    const readme = [
-      `outfold v${report.outfoldVersion} — Offline Diagnostics Bundle`,
-      `Generated: ${report.generatedAt}`,
-      '',
-      'Contents:',
-      '  - report.json            Sanitized doctor, config, lifetime totals & low-savings summary',
-      '  - stats-anonymized.jsonl Recent command metadata (buckets & token counts only)',
-      ...(debugEvents.length
-        ? ['  - debug-anonymized.jsonl Detailed decision log (buckets, reasons, timings & numeric output shape only)']
-        : []),
-      '',
-      'Privacy guarantees:',
-      '  - Created 100% locally offline (no network requests).',
-      '  - Raw command outputs, raw-cache contents, secrets, env vars, usernames, and raw CLI arguments are NOT included.',
-      '  - Review the files before sharing in a GitHub Issue or chat.',
-      ''
-    ].join('\n');
     const jsonl = rows.map((r) => JSON.stringify(r)).join('\n') + (rows.length ? '\n' : '');
     const entries = [
-      { name: 'README.txt', data: readme },
       { name: 'report.json', data: JSON.stringify(report, null, 2) + '\n' },
       { name: 'stats-anonymized.jsonl', data: jsonl }
     ];
