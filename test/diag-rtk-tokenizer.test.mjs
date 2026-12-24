@@ -11,7 +11,8 @@ import {
   createZipBuffer,
   isAndroidTermux,
   redactPath,
-  shareFileOnAndroid
+  shareFileOnAndroid,
+  shareFileOnAndroidAsync
 } from '../src/cli/diag-export.mjs';
 import { stripAnsi, TuiScreen } from '../src/cli/tui.mjs';
 import { loadConfig } from '../src/config/loader.mjs';
@@ -148,7 +149,7 @@ test('RTK cascade stats: keeps both plugins in low-savings candidates and labels
   }
 });
 
-test('Offline diagnostics export: valid ZIP/JSON, strict anonymization, and Android share hook', () => {
+test('Offline diagnostics export: valid ZIP/JSON, strict anonymization, and Android share hook', async () => {
   assert.equal(redactPath('C:\\Users\\alice\\AppData\\Local\\outfold', 'C:\\Users\\alice'), '~\\AppData\\Local\\outfold');
   assert.equal(redactPath('C:\\Users\\bob\\project\\file.ts', 'C:\\Users\\other'), 'C:\\Users\\<USER>\\project\\file.ts');
   assert.equal(redactPath('/home/charlie/.outfold/runtime', ''), '/home/<USER>/.outfold/runtime');
@@ -224,20 +225,38 @@ test('Offline diagnostics export: valid ZIP/JSON, strict anonymization, and Andr
     assert.match(cliStdout, /\[OK\] Exported offline diagnostics \(zip,/);
     assert.ok(fs.existsSync(cliOut));
 
-    // Android share hook detection + mock termux-share invocation (POSIX)
+    // Android share hook detection + mock termux-open (preferred) and termux-share (fallback)
     assert.equal(isAndroidTermux({ TERMUX_VERSION: '0.118.1' }), true);
     if (process.platform !== 'win32') {
-      const fakeBinDir = path.join(tmp, 'fake-bin');
-      const logFile = path.join(tmp, 'share-args.txt');
-      fs.mkdirSync(fakeBinDir, { recursive: true });
-      const fakeShare = path.join(fakeBinDir, 'termux-share');
-      fs.writeFileSync(fakeShare, `#!/usr/bin/env sh\nprintf '%s\\n' "$@" > "${logFile}"\n`, { mode: 0o755 });
+      const nodeStub = (logFile) =>
+        `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(logFile)}, process.argv.slice(2).join('\\n') + '\\n');\n`;
+      const fakeOpenDir = path.join(tmp, 'fake-open-bin');
+      const openLog = path.join(tmp, 'open-args.txt');
+      fs.mkdirSync(fakeOpenDir, { recursive: true });
+      fs.writeFileSync(path.join(fakeOpenDir, 'termux-open'), nodeStub(openLog), { mode: 0o755 });
+      const openRes = shareFileOnAndroid(zipOut, {
+        env: { ...env, TERMUX_VERSION: '0.118.1', PATH: fakeOpenDir }
+      });
+      assert.equal(openRes.shared, true);
+      assert.equal(openRes.method, 'termux-open');
+      assert.deepEqual(fs.readFileSync(openLog, 'utf8').trim().split('\n'), ['--send', '--chooser', '--content-type', 'application/zip', zipOut]);
+
+      const asyncRes = await shareFileOnAndroidAsync(zipOut, {
+        env: { ...env, TERMUX_VERSION: '0.118.1', PATH: fakeOpenDir }
+      });
+      assert.equal(asyncRes.shared, true);
+      assert.equal(asyncRes.method, 'termux-open');
+
+      const fakeShareDir = path.join(tmp, 'fake-share-bin');
+      const shareLog = path.join(tmp, 'share-args.txt');
+      fs.mkdirSync(fakeShareDir, { recursive: true });
+      fs.writeFileSync(path.join(fakeShareDir, 'termux-share'), nodeStub(shareLog), { mode: 0o755 });
       const shareRes = shareFileOnAndroid(zipOut, {
-        env: { ...env, TERMUX_VERSION: '0.118.1', PATH: `${fakeBinDir}:${env.PATH || ''}` }
+        env: { ...env, TERMUX_VERSION: '0.118.1', PATH: fakeShareDir }
       });
       assert.equal(shareRes.shared, true);
-      const argsLogged = fs.readFileSync(logFile, 'utf8').trim().split('\n');
-      assert.deepEqual(argsLogged, ['-a', 'send', '-c', 'application/zip', '-t', 'diag-test.zip', zipOut]);
+      assert.equal(shareRes.method, 'termux-share');
+      assert.deepEqual(fs.readFileSync(shareLog, 'utf8').trim().split('\n'), ['-a', 'send', '-c', 'application/zip', '-t', 'diag-test.zip', zipOut]);
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

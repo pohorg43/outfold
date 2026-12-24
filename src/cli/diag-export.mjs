@@ -5,7 +5,7 @@
  * can open the native share sheet via `termux-share` for quick manual sending.
  */
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -274,30 +274,100 @@ export function buildDiagnosticsPayload({ statsReport, doctorReport, maxRows = 5
   return { report, rows, debugEvents };
 }
 
-export function shareFileOnAndroid(filePath, { env = process.env } = {}) {
+function resolveAndroidShareCommand(filePath, env = process.env) {
+  const ext = path.extname(filePath).toLowerCase();
+  const mime = ext === '.zip' ? 'application/zip' : ext === '.json' ? 'application/json' : 'application/octet-stream';
+  const openBin = findExecutable(['termux-open'], [], env);
+  if (openBin) {
+    return {
+      bin: openBin,
+      method: 'termux-open',
+      args: ['--send', '--chooser', '--content-type', mime, filePath]
+    };
+  }
+  const shareBin = findExecutable(['termux-share'], [], env);
+  if (shareBin) {
+    return {
+      bin: shareBin,
+      method: 'termux-share',
+      args: ['-a', 'send', '-c', mime, '-t', path.basename(filePath), filePath]
+    };
+  }
+  return null;
+}
+
+function formatShareError(method, errCode, status) {
+  if (errCode === 'ETIMEDOUT') {
+    return method === 'termux-share'
+      ? 'termux-share timed out (ensure Termux:API app is installed, or share the file manually).'
+      : `${method} timed out (share the file manually).`;
+  }
+  if (errCode) return `${method} failed (${errCode}).`;
+  return `${method} exited with code ${status ?? 'unknown'}.`;
+}
+
+export function shareFileOnAndroid(filePath, { env = process.env, timeoutMs = 4000 } = {}) {
   if (!isAndroidTermux(env)) {
     return { attempted: false, shared: false, method: 'none', message: 'Native share menu is only available on Android/Termux.' };
   }
-  const shareBin = findExecutable(['termux-share'], [], env);
-  if (!shareBin) {
-    return { attempted: false, shared: false, method: 'termux-share', message: '`termux-share` not found (install `termux-api` package to open Android share menu).' };
+  const spec = resolveAndroidShareCommand(filePath, env);
+  if (!spec) {
+    return { attempted: false, shared: false, method: 'termux-open', message: '`termux-open` / `termux-share` not found (share the file manually).' };
   }
-  const ext = path.extname(filePath).toLowerCase();
-  const mime = ext === '.zip' ? 'application/zip' : ext === '.json' ? 'application/json' : 'application/octet-stream';
   try {
-    const res = spawnSync(shareBin, ['-a', 'send', '-c', mime, '-t', path.basename(filePath), filePath], {
+    const res = spawnSync(spec.bin, spec.args, {
       stdio: 'ignore',
-      timeout: 15000,
+      timeout: timeoutMs,
       windowsHide: true,
       env
     });
     if (!res.error && res.status === 0) {
-      return { attempted: true, shared: true, method: 'termux-share', message: 'Opened Android share menu.' };
+      return { attempted: true, shared: true, method: spec.method, message: `Opened Android share menu (${spec.method}).` };
     }
-    return { attempted: true, shared: false, method: 'termux-share', message: `termux-share exited with code ${res.status ?? 'error'}.` };
+    return { attempted: true, shared: false, method: spec.method, message: formatShareError(spec.method, res.error?.code, res.status) };
   } catch (err) {
-    return { attempted: true, shared: false, method: 'termux-share', message: err?.message || 'termux-share failed.' };
+    return { attempted: true, shared: false, method: spec.method, message: err?.message || `${spec.method} failed.` };
   }
+}
+
+export function shareFileOnAndroidAsync(filePath, { env = process.env, timeoutMs = 4000 } = {}) {
+  if (!isAndroidTermux(env)) {
+    return Promise.resolve({ attempted: false, shared: false, method: 'none', message: 'Native share menu is only available on Android/Termux.' });
+  }
+  const spec = resolveAndroidShareCommand(filePath, env);
+  if (!spec) {
+    return Promise.resolve({ attempted: false, shared: false, method: 'termux-open', message: '`termux-open` / `termux-share` not found (share the file manually).' });
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    let child;
+    try {
+      child = spawn(spec.bin, spec.args, { stdio: 'ignore', windowsHide: true, env });
+    } catch (err) {
+      finish({ attempted: true, shared: false, method: spec.method, message: err?.message || `${spec.method} failed.` });
+      return;
+    }
+    const timer = setTimeout(() => {
+      try { child.kill('SIGTERM'); } catch {}
+      finish({ attempted: true, shared: false, method: spec.method, message: formatShareError(spec.method, 'ETIMEDOUT', null) });
+    }, timeoutMs);
+    child.once('error', (err) => {
+      finish({ attempted: true, shared: false, method: spec.method, message: formatShareError(spec.method, err?.code, null) });
+    });
+    child.once('close', (code) => {
+      if (code === 0) {
+        finish({ attempted: true, shared: true, method: spec.method, message: `Opened Android share menu (${spec.method}).` });
+      } else {
+        finish({ attempted: true, shared: false, method: spec.method, message: formatShareError(spec.method, '', code) });
+      }
+    });
+  });
 }
 
 export function exportDiagnosticsBundle({

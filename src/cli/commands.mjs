@@ -16,7 +16,7 @@ import { CATEGORIES, OPT_IN_RULES, countActiveRules } from '../core/registry.mjs
 import { findRtkBin, getRtkVersion, readRtkSummary, tryRtkRewrite } from '../integrations/rtk.mjs';
 import { installLatestRtkDev } from '../integrations/rtk-installer.mjs';
 import { clearDebugLog, clearRawCache, getDebugLogStats, getRawCacheStats, readDebugEvents, readLowSavingsCandidates, readRecentRows, readTotals } from '../storage/index.mjs';
-import { exportDiagnosticsBundle } from './diag-export.mjs';
+import { exportDiagnosticsBundle, isAndroidTermux, shareFileOnAndroidAsync } from './diag-export.mjs';
 import { renderPanel, renderTable, S, termWidth, TuiScreen } from './tui.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -701,7 +701,14 @@ export async function runInteractiveTui(env = process.env) {
               headerFn: renderDashboard,
               title: 'Exporting Diagnostics',
               message: 'Collecting & compressing offline diagnostics bundle…',
-              task: () => cmdDiagExport({ env })
+              task: async (update) => {
+                const exported = cmdDiagExport({ env, share: false });
+                if (isAndroidTermux(env) && !env.CI) {
+                  update('Opening Android share menu…', path.basename(exported.outFile));
+                  exported.share = await shareFileOnAndroidAsync(exported.outFile, { env });
+                }
+                return exported;
+              }
             });
             const body = [
               `${S.mintBold}✓ Saved offline diagnostics bundle:${S.reset}`,
