@@ -19,7 +19,7 @@ import { findExecutable } from '../adapters/runtime.mjs';
 import { createEngine, isBinaryBuffer } from './engine.mjs';
 import { classifyShellCommand, isStreamingCommand } from '../policy/shell-policy.mjs';
 import { findRtkBin, tryRtkRewrite } from '../integrations/rtk.mjs';
-import { formatRecallLabel, hashLine, loadRecentFingerprints, makeRecentNamespace, recordDebugEvent, recordStatDetached, saveRawOutput, saveRecentFingerprints } from '../storage/index.mjs';
+import { formatRecallLabel, hashLine, loadBaseline, loadRecentFingerprints, makeBaselineKey, makeRecentNamespace, recordDebugEvent, recordStatDetached, saveRawOutput, saveRecentFingerprints, updateBaseline } from '../storage/index.mjs';
 
 const BIN_SCRIPT = fileURLToPath(new URL('../../bin/outfold.mjs', import.meta.url));
 
@@ -166,16 +166,19 @@ export async function execFilteredCommand(command, {
     sessionId: env.CODEX_THREAD_ID || env.CLAUDE_SESSION_ID || env.OUTFOLD_SESSION_ID || '',
     cwd: process.cwd()
   });
+  const baselineKey = makeBaselineKey({ cwd: process.cwd(), cmd, tool: 'shell' });
   const engine = createEngine(cfg, {
     homeDir: HOME,
     saveRaw: (text, rc) => saveRawOutput(text, rc, env),
     formatRecallLabel,
     hashLine,
     loadRecentFingerprints: (ns) => loadRecentFingerprints(ns, env),
-    saveRecentFingerprints: (ns, hashes) => saveRecentFingerprints(ns, hashes, env)
+    saveRecentFingerprints: (ns, hashes) => saveRecentFingerprints(ns, hashes, env),
+    loadBaseline: (key) => loadBaseline(key, env),
+    updateBaseline: (key, hashes, opts) => updateBaseline(key, hashes, { ...opts, env })
   });
   const t0 = performance.now();
-  const res = engine.process(rawText, { cmd, tool: 'shell', recentNs });
+  const res = engine.process(rawText, { cmd, tool: 'shell', recentNs, baselineKey, exitCode: status });
   const durationMs = performance.now() - t0;
   await writeOutput(res.text);
 

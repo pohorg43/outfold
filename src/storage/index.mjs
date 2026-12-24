@@ -34,3 +34,11 @@ export {
   getDebugLogStats,
   clearDebugLog
 } from './debug-log.mjs';
+
+export {
+  BASELINE_MIN_OK_RUNS,
+  makeBaselineKey,
+  isInherentHighEntropyBucket,
+  loadBaseline,
+  updateBaseline
+} from './baseline-store.mjs';

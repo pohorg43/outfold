@@ -82,7 +82,7 @@ During normal use, outfold checks up to 64 names at a time for abandoned tempora
 - **100% Offline Runtime:** zero HTTP telemetry; raw output text is never persisted to stats files.
 
 <!-- outfold:categories:start -->
-## Compression Categories (8 Categories · 67 Default + 3 Opt-in)
+## Compression Categories (8 Categories · 68 Default + 3 Opt-in)
 
 | # | Category | Rules | Tier | Coverage |
 | :-: | :--- | :-: | :-: | :--- |
@@ -93,7 +93,7 @@ During normal use, outfold checks up to 64 names at a time for abandoned tempora
 | 5 | `logs_errors` | 11+2 | `lossless` + `smart` | logcat/ISO/CI-tab/syslog/access-log headers, git-log & line repeats (lossless) + log dedup, fs error floods & usage walls (smart) (+ opt-in experimental `numeric-template`, `cross-output-dedup`) |
 | 6 | `stacks_processes` | 4 | `smart` | Python/Node/JVM vendor frame folding, ps wrapper cleanup, ps -Af column hoisting, and --add-opens bursts |
 | 7 | `binary_re` | 7 | `lossless` + `smart` | All-00/FF hexdump, ELF64 zeros, <.+0x..>, nop sleds (lossless) + raw disasm opcodes & javap -v (smart) |
-| 8 | `budgets` | 6 | `smart` | Adaptive middle-folding, oversized diff budget (stat + hunks + raw-cache), >4KB single-line/blob trimming, and homogeneous array RLE |
+| 8 | `budgets` | 7 | `smart` | Adaptive middle-folding, hybrid baseline novelty anomalies, oversized diff budget (stat + hunks + raw-cache), >4KB single-line/blob trimming, and homogeneous array RLE |
 <!-- outfold:categories:end -->
 
 ## Configuration (`schemaVersion: 1`)

@@ -62,8 +62,10 @@ jobs:
             VERSION_NAME="${PKG_VER}-${SHORT_SHA}"
             ZIP_NAME="outfold-${PKG_VER}-b${RUN_NUM}-${SHORT_SHA}.zip"
             IS_TAG="false"
-            if [[ "${GITHUB_EVENT_NAME}" == "push" ]] && [ -n "$(git tag --points-at HEAD 'v*')" ]; then
-              HEAD_HAS_VTAG="true"
+            if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+              if [ -n "$(git tag --points-at HEAD 'v*')" ] || git ls-remote --tags origin 'refs/tags/v*' | grep -q "^${GITHUB_SHA}[[:space:]]"; then
+                HEAD_HAS_VTAG="true"
+              fi
             fi
           fi
 

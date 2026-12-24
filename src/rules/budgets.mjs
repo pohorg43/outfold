@@ -4,6 +4,7 @@
 
 import { diagnosticPreview, safePrefixEnd } from './terminal.mjs';
 import { foldDiffHeaders } from './paths-dicts.mjs';
+import { extractLineTemplates, resolvePrefixStateAt } from './line-template.mjs';
 import { tableErrorRows } from './table-diagnostics.mjs';
 
 export function rleRepeatedArrayLiterals(lines, rules) {
@@ -470,6 +471,99 @@ function findRareLines(midLines) {
   return rare;
 }
 
+const NOVEL_SIGNAL_RE =
+  /(?:\b[A-Z]{3,}\b|\[[!*xX?]\]|0[xX][0-9a-fA-F]{4,}|\b5\d{2}\b|\b(?:status|code|rc|err|exit)\s*[:=]\s*[^\s,;]+|[^\x00-\x7F]{3,})/;
+
+function findRareLinesV1(midLines, { extracted, baseline } = {}) {
+  if (!midLines || midLines.length < 16) return [];
+  const { templates, hashes } = extracted || extractLineTemplates(midLines);
+  const freqs = new Map();
+  let validCount = 0;
+  for (let i = 0; i < midLines.length; i++) {
+    const h = hashes[i];
+    if (!h) continue;
+    validCount++;
+    freqs.set(h, (freqs.get(h) || 0) + 1);
+  }
+  if (validCount < 8 || freqs.size * 2 > validCount) return [];
+
+  const suppressKnown = Boolean(baseline?.active && !baseline.highEntropy && baseline.knownCounts?.size);
+  const candidates = [];
+  for (let i = 0; i < midLines.length; i++) {
+    const h = hashes[i];
+    if (!h) continue;
+    const freq = freqs.get(h) || 0;
+    if (freq > 2) continue;
+    if (suppressKnown && (baseline.knownCounts.get(h) || 0) >= 2) continue;
+    const raw = (extracted?.reconstructed?.[i] || midLines[i] || '');
+    const score = (NOVEL_SIGNAL_RE.test(raw) ? 2 : 0) + (freq === 1 ? 1 : 0);
+    candidates.push({ idx: i, score, tmpl: templates[i] });
+  }
+  candidates.sort((a, b) => b.score - a.score || a.idx - b.idx);
+  return candidates.map((c) => c.idx);
+}
+
+function hasKnownAnchorInEdges(allLines, head, tail, baseline) {
+  if (!Array.isArray(allLines) || !baseline?.knownCounts?.size) return false;
+  const n = allLines.length;
+  const edgeSample = [...allLines.slice(0, Math.min(head, 40)), ...allLines.slice(Math.max(head, n - Math.min(tail, 40)))];
+  if (!edgeSample.length) return false;
+  const { hashes } = extractLineTemplates(edgeSample);
+  for (const h of hashes) {
+    if (h && baseline.knownCounts.has(h)) return true;
+  }
+  return false;
+}
+
+function findBaselineNovelLines(midLines, { extracted, baseline, ignored, alreadyShown, hasEdgeAnchor = false } = {}) {
+  if (!midLines || midLines.length < 3) return [];
+  if (!baseline?.active || baseline.highEntropy || !baseline.knownCounts?.size) return [];
+
+  const { hashes } = extracted || extractLineTemplates(midLines);
+  const uniqueAll = new Set();
+  const novelGroups = new Map(); // hash -> { firstIdx, count }
+  let knownLineCount = 0;
+
+  for (let i = 0; i < midLines.length; i++) {
+    const h = hashes[i];
+    if (!h) continue;
+    if (PASSING_TEST_OK_RE.test(midLines[i] || '')) continue;
+    uniqueAll.add(h);
+    if (baseline.knownCounts.has(h)) {
+      knownLineCount++;
+      continue;
+    }
+    let g = novelGroups.get(h);
+    if (!g) {
+      g = { firstIdx: i, count: 0 };
+      novelGroups.set(h, g);
+    }
+    g.count++;
+  }
+
+  // Drift / argument-change guard:
+  // - If ZERO lines match the historical baseline anywhere (neither in mid nor in head/tail), format changed completely.
+  // - If many distinct novel templates (>=4) exceed 45% of unique templates, suppress drift noise.
+  if (uniqueAll.size < 1 || novelGroups.size === 0) return [];
+  if (knownLineCount === 0 && !hasEdgeAnchor) return [];
+  if (novelGroups.size >= 4 && novelGroups.size / uniqueAll.size > 0.45) return [];
+
+  const ranked = [];
+  for (const g of novelGroups.values()) {
+    const idx = g.firstIdx;
+    if (ignored?.has(idx) || alreadyShown?.has(idx)) continue;
+    const raw = extracted?.reconstructed?.[idx] || midLines[idx] || '';
+    if (!raw || OUTFOLD_SYNTHETIC_LINE_RE.test(midLines[idx] || '')) continue;
+    const score =
+      (g.count >= 3 ? 3 : g.count === 2 ? 1 : 0) +
+      (NOVEL_SIGNAL_RE.test(raw) ? 2 : 0) +
+      (raw.length >= 12 && raw.length <= 200 ? 1 : 0);
+    ranked.push({ idx, count: g.count, score });
+  }
+  ranked.sort((a, b) => b.score - a.score || a.idx - b.idx);
+  return ranked;
+}
+
 function appendOmittedSummaryNote(marker, note) {
   if (!note) return marker;
   return marker.endsWith(')') ? `${marker.slice(0, -1)}; ${note})` : `${marker} (${note})`;
@@ -477,12 +571,15 @@ function appendOmittedSummaryNote(marker, note) {
 
 // Scan the actual gap, even for tables, small gaps or logs with a section index.
 // A cluster describes proximity, not equivalence: nearby errors may be unrelated.
-function summarizeAndSurfaceOmitted(mid, start, { isTable, tableRows, anomalies, patterns, room }) {
+function summarizeAndSurfaceOmitted(mid, start, { isTable, tableRows, anomalies, patterns, room, anomalyMode = 'v0', baseline = null, prefixState = null, hasEdgeAnchor = false }) {
   const maxErrors = Math.max(0, Number(anomalies?.maxErrors ?? 5));
   const maxSpikes = Math.max(0, Number(anomalies?.maxSpikes ?? 3));
+  const maxNovel = Math.max(0, Number(anomalies?.maxNovel ?? 3));
   const maxRare = Math.max(0, Number(anomalies?.maxRare ?? 3));
   const maxSurface = Math.max(0, Number(anomalies?.maxSurface ?? 5));
   const maxSurfaceChars = Math.max(0, Number(anomalies?.maxChars ?? 1600));
+  const extracted = anomalyMode !== 'v0' && !isTable ? extractLineTemplates(mid, prefixState || undefined) : null;
+  const displayLine = (idx) => (extracted?.reconstructed?.[idx] || mid[idx] || '');
   const userErrors = compileUserPatterns(patterns?.error);
   const userWarns = compileUserPatterns(patterns?.warn);
   const userSurface = compileUserPatterns(patterns?.surface);
@@ -520,14 +617,14 @@ function summarizeAndSurfaceOmitted(mid, start, { isTable, tableRows, anomalies,
 
   const shown = new Map();
   let used = 0;
-  const push = (idx, symbol, focus = 0, priority = false) => {
+  const push = (idx, symbol, focus = 0, priority = false, suffix = '') => {
     if (shown.has(idx) || ignored.has(idx) || !mid[idx] || used >= maxSurfaceChars) return false;
-    const raw = mid[idx];
+    const raw = displayLine(idx);
     const row = tableRows.has(start + idx);
     const body = row ? raw : raw.trim();
     if (!body) return false;
     const offset = row ? focus : Math.max(0, focus - (raw.length - raw.trimStart().length));
-    const line = `  ${symbol} L${start + idx + 1}: ${diagnosticPreview(body, offset)}`;
+    const line = `  ${symbol} L${start + idx + 1}: ${diagnosticPreview(body, offset)}${suffix}`;
     const cost = line.length + 1;
     if (used + cost > maxSurfaceChars) return false;
     if (!priority && (used + cost > room.chars || shown.size >= room.lines)) return false;
@@ -580,9 +677,9 @@ function summarizeAndSurfaceOmitted(mid, start, { isTable, tableRows, anomalies,
   // Charge the summary before optional context, not after packing the edges.
   if (parts.length) room.chars -= appendOmittedSummaryNote('', 'pattern scan: ' + parts.join(', ')).length;
 
-  const context = (i, symbol) => {
+  const context = (i, symbol, suffix = '') => {
     if (!mid[i] || errors.has(i) || custom.has(i) || tableRows.has(start + i) || OUTFOLD_SYNTHETIC_LINE_RE.test(mid[i])) return false;
-    return push(i, symbol);
+    return push(i, symbol, 0, false, suffix);
   };
   for (const i of selected) {
     if (tableRows.has(start + i)) continue;
@@ -600,15 +697,28 @@ function summarizeAndSurfaceOmitted(mid, start, { isTable, tableRows, anomalies,
     const reserve = `, ${max} ${label}`.length;
     room.chars -= reserve;
     let n = 0;
-    for (const idx of find(mid)) {
+    for (const item of find(mid)) {
       if (n >= max || shown.size >= room.lines) break;
-      if (context(idx, symbol)) n++;
+      const idx = typeof item === 'number' ? item : item.idx;
+      const suffix = typeof item === 'object' && item.count >= 3 ? ` (×${item.count})` : '';
+      if (context(idx, symbol, suffix)) n++;
     }
     if (n) parts.push(`${n} ${label}`);
     else room.chars += reserve;
   };
   secondary(findNumericOutliers, maxSpikes, '~', 'spike');
-  secondary(findRareLines, maxRare, '*', 'rare');
+  if (anomalyMode === 'v2') {
+    secondary(
+      (m) => findBaselineNovelLines(m, { extracted, baseline, ignored, alreadyShown: shown, hasEdgeAnchor }),
+      maxNovel,
+      '+',
+      'novel'
+    );
+  }
+  const rareFinder = anomalyMode === 'v0'
+    ? findRareLines
+    : (m) => findRareLinesV1(m, { extracted, baseline: anomalyMode === 'v2' ? baseline : null });
+  secondary(rareFinder, maxRare, '*', 'rare');
   const surfaced = [...shown.keys()].sort((a, b) => a - b).map(i => shown.get(i));
   return { note: parts.length ? `pattern scan: ${parts.join(', ')}` : '', surfaced };
 }
@@ -617,7 +727,7 @@ function summarizeAndSurfaceOmitted(mid, start, { isTable, tableRows, anomalies,
 // keeps its previous proportions; minima never force 70 lines into a 20-line view.
 export function foldMiddleToBudget(lines, rules, {
   maxLines = 220, maxChars = 9200, makeMarker, isTable = false, anomalies, patterns,
-  hadTrailingNewline = true, recallChars = 0
+  hadTrailingNewline = true, recallChars = 0, anomalyMode = 'v0', baseline = null
 }) {
   const n = lines.length;
   if (n < 3) return null;
@@ -673,7 +783,11 @@ export function foldMiddleToBudget(lines, rules, {
     const mid = lines.slice(head, n - tail);
     const bare = appendRtkRecallNote(makeMarker(mid.length), mid);
     const room = { chars: capacity - edgeCost() - bare.length - 1, lines: maxLines - head - tail - 1 };
-    const sig = summarizeAndSurfaceOmitted(mid, head, { isTable, tableRows, anomalies, patterns, room: { ...room } });
+    const prefixState = anomalyMode !== 'v0' && !isTable ? resolvePrefixStateAt(lines, head) : null;
+    const hasEdgeAnchor = anomalyMode === 'v2' && !isTable && baseline?.active && !baseline.highEntropy
+      ? hasKnownAnchorInEdges(lines, head, tail, baseline)
+      : false;
+    const sig = summarizeAndSurfaceOmitted(mid, head, { isTable, tableRows, anomalies, patterns, room: { ...room }, anomalyMode, baseline, prefixState, hasEdgeAnchor });
     const marker = appendOmittedSummaryNote(bare, sig.note);
     const extra = cost(sig.surfaced) + marker.length - bare.length;
     const tooWide = extra > room.chars;

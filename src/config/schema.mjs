@@ -18,6 +18,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   anomalies: {
     maxErrors: 5,
     maxSpikes: 3,
+    maxNovel: 3,
     maxRare: 3,
     maxSurface: 5,
     maxChars: 1600
@@ -123,6 +124,7 @@ export function normalizeConfig(raw = {}, hostId = '') {
     anomalies: {
       maxErrors: clampInt(merged.anomalies?.maxErrors, DEFAULT_CONFIG.anomalies.maxErrors, 0, 20),
       maxSpikes: clampInt(merged.anomalies?.maxSpikes, DEFAULT_CONFIG.anomalies.maxSpikes, 0, 20),
+      maxNovel: clampInt(merged.anomalies?.maxNovel, DEFAULT_CONFIG.anomalies.maxNovel, 0, 20),
       maxRare: clampInt(merged.anomalies?.maxRare, DEFAULT_CONFIG.anomalies.maxRare, 0, 20),
       maxSurface: clampInt(merged.anomalies?.maxSurface, DEFAULT_CONFIG.anomalies.maxSurface, 0, 20),
       maxChars: clampInt(merged.anomalies?.maxChars, DEFAULT_CONFIG.anomalies.maxChars, 0, 8000)

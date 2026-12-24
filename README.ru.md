@@ -80,7 +80,7 @@ outfold uninstall --yes               # полное удаление делег
 - **100% офлайн-рантайм:** никакой HTTP-телеметрии; текст выводов никогда не сохраняется в файлы статистики.
 
 <!-- outfold:categories:start -->
-## Категории сжатия (8 категорий · 67 по умолчанию + 3 опционально)
+## Категории сжатия (8 категорий · 68 по умолчанию + 3 опционально)
 
 | # | Категория | Правила | Уровень | Покрытие |
 | :-: | :--- | :-: | :-: | :--- |
@@ -91,7 +91,7 @@ outfold uninstall --yes               # полное удаление делег
 | 5 | `logs_errors` | 11+2 | `lossless` + `smart` | Шапки logcat/ISO/CI-табов/syslog/access-log, git-log, повторы строк (lossless) + дедупликация логов, Permission denied и usage-стены (smart) (+ экспериментально `numeric-template`, `cross-output-dedup`) |
 | 6 | `stacks_processes` | 4 | `smart` | Свёртка фреймворковых кадров Python/Node/JVM, очистка ps-обёрток, вынесение колонок ps -Af и серий --add-opens |
 | 7 | `binary_re` | 7 | `lossless` + `smart` | Нули/FF hexdump, ELF64, <.+0x..>, nop-следы (lossless) + сырые опкоды дизасма и javap -v (smart) |
-| 8 | `budgets` | 6 | `smart` | Адаптивная свёртка середины, бюджет крупных diff (stat + ханки + raw-cache), обрезка >4KB строк/блобов и RLE однородных массивов |
+| 8 | `budgets` | 7 | `smart` | Адаптивная свёртка середины, гибридный детектор базлайн-аномалий, бюджет крупных diff (stat + ханки + raw-cache), обрезка >4KB строк/блобов и RLE однородных массивов |
 <!-- outfold:categories:end -->
 
 ## Конфигурация (`schemaVersion: 1`)

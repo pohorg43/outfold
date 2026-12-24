@@ -77,11 +77,11 @@ export const CATEGORIES = Object.freeze([
   {
     id: 'budgets',
     tier: 'smart',
-    rules: ['head-tail-fold', 'char-budget', 'diff-budget', 'long-line', 'long-blob', 'array-rle'],
+    rules: ['head-tail-fold', 'char-budget', 'diff-budget', 'long-line', 'long-blob', 'array-rle', 'baseline-anomalies'],
     title: { ru: 'Бюджет контекста и блобы', en: 'Context Budgets & Blobs' },
     desc: {
-      ru: 'Адаптивная свёртка середины, бюджет крупных diff (stat + ханки + raw-cache), обрезка >4KB строк/блобов и RLE однородных массивов',
-      en: 'Adaptive middle-folding, oversized diff budget (stat + hunks + raw-cache), >4KB single-line/blob trimming, and homogeneous array RLE'
+      ru: 'Адаптивная свёртка середины, гибридный детектор базлайн-аномалий, бюджет крупных diff (stat + ханки + raw-cache), обрезка >4KB строк/блобов и RLE однородных массивов',
+      en: 'Adaptive middle-folding, hybrid baseline novelty anomalies, oversized diff budget (stat + hunks + raw-cache), >4KB single-line/blob trimming, and homogeneous array RLE'
     }
   }
 ]);

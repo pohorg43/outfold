@@ -22,6 +22,7 @@ import { foldSyslogHeaders, foldLogcatHeaders, foldIsoLogHeaders, foldAccessLogH
 import { foldPythonTracebacks, foldJvmStackTraces, foldNodeStackTraces, foldPsAndJvmNoise, foldPsProcessRows } from '../rules/stacks-procs.mjs';
 import { matchUniformHexLine, foldElfLeadingZeros, foldDisasmSelfSymbols, foldDisasmNopSleds, foldDisasmOpcodes, foldJavapBoilerplate } from '../rules/binary-re.mjs';
 import { isDiagnosticLine, rleRepeatedArrayLiterals, foldMiddleToBudget, foldDiffToBudget } from '../rules/budgets.mjs';
+import { extractLineTemplates } from '../rules/line-template.mjs';
 
 export { CATEGORIES, OPT_IN_RULES, ALL_RULES, CATEGORY_IDS, RULE_TO_CATEGORY, createRuleGate, isBinaryBuffer };
 
@@ -136,6 +137,12 @@ export function createEngine(config = {}, deps = {}) {
       return formatRecall(rawInfo) || defaultFormatRecall(rawInfo);
     };
 
+    const anomalyMode = ctx.anomalyMode || (allow('baseline-anomalies') ? 'v2' : 'v1');
+    let baselineData = ctx.baseline || null;
+    if (!baselineData && anomalyMode === 'v2' && ctx.baselineKey && typeof deps.loadBaseline === 'function') {
+      try { baselineData = deps.loadBaseline(ctx.baselineKey); } catch {}
+    }
+
     // One budget path for tables, stitched sections and ordinary logs. Child
     // chunks can flag loss, but never create their own file, marker or preview.
     const budgetLines = (lines, { table = false, compound = false, diff = false } = {}) => {
@@ -155,6 +162,8 @@ export function createEngine(config = {}, deps = {}) {
           : foldMiddleToBudget(body, rules, {
               maxLines, maxChars, anomalies, patterns, isTable: table, hadTrailingNewline,
               recallChars: label ? label.length + 3 : 0,
+              anomalyMode,
+              baseline: baselineData,
               makeMarker: omitted => `  ... (${omitted} middle ${table ? 'table rows' : 'lines'} omitted${note})`
             });
         if (folded) return trailing ? [...folded, ''] : folded;
@@ -640,6 +649,7 @@ export function createEngine(config = {}, deps = {}) {
       needsRawRecall = jsonBaseline.needsRawRecall;
     }
 
+    const preBudgetLines = !isDiff ? lines : null;
     if (!isDiff) lines = budgetLines(lines);
 
     // Empty rows in generated tables are data, not padding.
@@ -677,11 +687,40 @@ export function createEngine(config = {}, deps = {}) {
         } catch {}
       }
     };
+    const saveBaseline = () => {
+      if (
+        anomalyMode === 'v2' &&
+        !isDiff &&
+        ctx.exitCode === 0 &&
+        ctx.baselineKey &&
+        preBudgetLines &&
+        preBudgetLines.length >= 10 &&
+        typeof deps.updateBaseline === 'function'
+      ) {
+        try {
+          const { hashes, reconstructed } = extractLineTemplates(preBudgetLines);
+          // Never poison the healthy baseline with diagnostic error/warn lines even when exitCode === 0.
+          const unique = [];
+          const seen = new Set();
+          for (let i = 0; i < hashes.length; i++) {
+            const h = hashes[i];
+            if (!h || seen.has(h)) continue;
+            const fullLine = reconstructed[i] || preBudgetLines[i] || '';
+            if (isDiagnosticLine(fullLine, patterns)) continue;
+            seen.add(h);
+            unique.push(h);
+          }
+          if (unique.length >= 1) deps.updateBaseline(ctx.baselineKey, unique, { exitCode: 0 });
+        } catch {}
+      }
+    };
     if (!guard.ok) {
       saveCrossWindow(rawText);
+      saveBaseline();
       return unchanged(guard.reason);
     }
     saveCrossWindow(guard.text);
+    saveBaseline();
     return finish(guard.text, isDiff ? 'diff-integrity' : 'intact-lines');
   }
 
