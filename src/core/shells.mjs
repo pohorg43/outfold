@@ -7,12 +7,16 @@ function buildPowerShellArgs(cmd) {
   const script = [
     '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
     '$OutputEncoding = [System.Text.Encoding]::UTF8',
-    '$global:LASTEXITCODE = 0',
+    '$Error.Clear()',
+    '$global:LASTEXITCODE = $null',
     cmd,
     '$__of_ok = $?',
     '$__of_ec = $LASTEXITCODE',
     // A successful cmdlet leaves the last native exit code stale.
     'if ($__of_ok) { exit 0 }',
+    // In Windows PowerShell 5.1, `native 2>&1` wraps stderr lines in NativeCommandError
+    // and flips `$?` to `$false` even when the native command exited 0.
+    "if ($__of_ec -eq 0 -and $Error.Count -gt 0 -and $Error[0].FullyQualifiedErrorId -like 'NativeCommandError*') { exit 0 }",
     'if ($null -ne $__of_ec -and $__of_ec -ne 0) { exit [int]$__of_ec }',
     'exit 1'
   ].join('\n');
@@ -28,7 +32,8 @@ export function findWindowsBash(env = process.env) {
   return findExecutable(['bash'], git, { PATH: dirs.join(';') });
 }
 
-const PS_SYNTAX = /\b(?:Get|Set|Select|Where|ForEach|Out|Write|Remove|New|Test|ConvertFrom|ConvertTo|Format)-[a-z]|\$env:|\$_|\$\(/i;
+const PS_SYNTAX =
+  /(?<![-\w])(?:Get|Set|Select|Where|ForEach|Out|Write|Remove|New|Test|ConvertFrom|ConvertTo|Format|Start|Stop|Restart|Invoke|Copy|Move|Rename|Clear|Add|Resolve|Join|Split|Measure|Sort|Group|Compare|Expand|Compress|Import|Export)-[A-Za-z]{2,}\b|\$env:|\$_|\$\(|\$[A-Za-z_]\w*\s*=|\[[A-Za-z][\w.]*\]::/i;
 const CMD_SYNTAX = /(?:^|[|&\n])\s*(?:dir\s+\/[a-z]|set\s+[A-Za-z_][A-Za-z0-9_]*=|if\s+errorlevel\b|type\s+\S|findstr\b|where\s+\S)/i;
 
 function detectWindowsShell(cmd, pref, host, env) {
@@ -59,22 +64,35 @@ export function commandSpec(command, { host = 'cli', env = process.env, isWin = 
 
 // A hook may not know the caller's interpreter. $SHELL describes the login
 // shell, not necessarily the host tool. Don't translate dialect-specific code.
-export function canWrapShell(cmd, { outerShell, windowsShell = 'auto', env = process.env, isWin = IS_WIN }) {
+export function explainWrapShellFailure(cmd, { outerShell, windowsShell = 'auto', env = process.env, isWin = IS_WIN } = {}) {
   if (!isWin) {
-    if (outerShell) return POSIX_SHELLS.includes(outerShell) &&
-      (outerShell === 'sh' || Boolean(findExecutable([outerShell], [], env)));
+    if (outerShell) {
+      if (!POSIX_SHELLS.includes(outerShell)) return 'unsupported-outer-shell';
+      return (outerShell === 'sh' || Boolean(findExecutable([outerShell], [], env))) ? null : 'missing-posix-shell';
+    }
     const dialectSyntax = /\[\[|\(\(|[<>]\(|\$['"]|\$\{[!^]|\$[({]?(?:BASH|ZSH)\w*|\|&|&>|\*\*\/|\{[^{}\s]*,[^{}\s]*\}|\b\w+\+?=\(|\bpipefail\b/;
     const dialectBuiltin = /(?:^|[;\n])\s*(?:source|function|shopt|setopt|autoload|fish_\w+|and|or|set\s+-\w*[gx])\b/;
-    return !dialectSyntax.test(cmd) && !dialectBuiltin.test(cmd);
+    if (dialectSyntax.test(cmd)) return 'posix-dialect-syntax';
+    if (dialectBuiltin.test(cmd)) return 'posix-dialect-builtin';
+    return null;
   }
-  if (outerShell && !['bash', 'powershell', 'cmd'].includes(outerShell)) return false;
+  if (outerShell && !['bash', 'powershell', 'cmd'].includes(outerShell)) return 'unsupported-outer-shell';
   const dialect = windowsShell === 'auto' ? outerShell : windowsShell;
-  if (!dialect) return !PS_SYNTAX.test(cmd) && !CMD_SYNTAX.test(cmd) && !/[$`%!]|&&|\|\||\[\[|[<>]\(/.test(cmd);
-  if (dialect === 'bash') return Boolean(findWindowsBash(env));
-  if (dialect === 'powershell' && /&&|\|\|/.test(cmd)) {
-    return Boolean(findExecutable(['pwsh'], [], env));
+  if (!dialect) {
+    if (PS_SYNTAX.test(cmd)) return 'unknown-win-ps-syntax';
+    if (CMD_SYNTAX.test(cmd)) return 'unknown-win-cmd-syntax';
+    if (/[$`%!]|&&|\|\||\[\[|[<>]\(/.test(cmd)) return 'unknown-win-dialect';
+    return null;
   }
-  return true;
+  if (dialect === 'bash') return findWindowsBash(env) ? null : 'missing-git-bash';
+  if (dialect === 'powershell' && /&&|\|\|/.test(cmd)) {
+    return findExecutable(['pwsh'], [], env) ? null : 'ps-and-or-no-pwsh';
+  }
+  return null;
+}
+
+export function canWrapShell(cmd, opts = {}) {
+  return !explainWrapShellFailure(cmd, opts);
 }
 
 const quotePosix = s => `'${s.replace(/'/g, `'\\''`)}'`;

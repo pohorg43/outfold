@@ -22,5 +22,13 @@ export function detectAlreadyFiltered(text) {
   return null;
 }
 
+export function explainAlreadyFiltered(text) {
+  if (!text || text.length < 24) return null;
+  if (OUTFOLD_MARKER_RE.test(text)) return 'outfold';
+  if (AGY_SPILL_RE.test(text) || SAVED_FILE_RE.test(text)) return 'agy-spill';
+  if (FOREIGN_SPILL_RE.test(text)) return 'foreign-spill';
+  return null;
+}
+
 // Keep the existing import path. Only shell policy knows command positions.
 export { isAlreadyWrappedCommand } from './shell-policy.mjs';

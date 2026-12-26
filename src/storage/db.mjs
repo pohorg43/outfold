@@ -16,7 +16,9 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { resolveRuntimePaths } from '../config/paths.mjs';
 
-const DB_TIMEOUT_MS = 5000;
+const DB_TIMEOUT_MS = 10000;
+const BUSY_RETRIES = 12;
+const BUSY_WAIT = new Int32Array(new SharedArrayBuffer(4));
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -93,12 +95,20 @@ function isBusyError(err) {
   return err?.errcode === 5 || err?.errcode === 6 || msg.includes('database is locked') || msg.includes('database is busy');
 }
 
+function sleepBusyJitter(attempt) {
+  const ms = Math.min(30, 2 + attempt * 2 + (process.pid % 5));
+  try { Atomics.wait(BUSY_WAIT, 0, 0, ms); } catch {}
+}
+
 export function runTx(db, fn) {
   for (let attempt = 0; ; attempt++) {
     try {
       db.exec('BEGIN IMMEDIATE');
     } catch (err) {
-      if (attempt < 4 && isBusyError(err)) continue;
+      if (attempt < BUSY_RETRIES && isBusyError(err)) {
+        sleepBusyJitter(attempt);
+        continue;
+      }
       throw err;
     }
     try {
@@ -107,7 +117,10 @@ export function runTx(db, fn) {
       return result;
     } catch (err) {
       try { db.exec('ROLLBACK'); } catch {}
-      if (attempt < 4 && isBusyError(err)) continue;
+      if (attempt < BUSY_RETRIES && isBusyError(err)) {
+        sleepBusyJitter(attempt);
+        continue;
+      }
       throw err;
     }
   }

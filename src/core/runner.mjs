@@ -7,7 +7,7 @@
 import { spawn } from 'node:child_process';
 import { claimJson, scratchDir } from '../storage/scratch.mjs';
 import { spawnCaptured, waitForCapture } from './spawn-captured.mjs';
-import { canWrapShell, commandSpec, formatWrappedInvocation } from './shells.mjs';
+import { commandSpec, explainWrapShellFailure, formatWrappedInvocation } from './shells.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -19,9 +19,13 @@ import { findExecutable } from '../adapters/runtime.mjs';
 import { createEngine, isBinaryBuffer } from './engine.mjs';
 import { classifyShellCommand, isStreamingCommand } from '../policy/shell-policy.mjs';
 import { findRtkBin, guardFalseGreenRtkOutput, tryRtkRewrite } from '../integrations/rtk.mjs';
-import { formatRecallLabel, hashLine, loadBaseline, loadRecentFingerprints, makeBaselineKey, makeRecentNamespace, recordDebugEvent, recordStatDetached, saveRawOutput, saveRecentFingerprints, updateBaseline } from '../storage/index.mjs';
+import { formatRecallLabel, hashLine, loadBaseline, loadRecentFingerprints, makeBaselineKey, makeRecentNamespace, recordDebugEvent, recordStat, recordStatDetached, saveRawOutput, saveRecentFingerprints, updateBaseline } from '../storage/index.mjs';
 
 const BIN_SCRIPT = fileURLToPath(new URL('../../bin/outfold.mjs', import.meta.url));
+// On Windows, AI host tools (`run_command`, `Bash`) execute commands inside a Job Object
+// (`KILL_ON_JOB_CLOSE`), which terminates detached tokenizer workers when `_exec-job` exits.
+// Tokenize inline for normal outputs <= 256 KB on Windows unless explicitly overridden.
+const WIN_INLINE_TOKENIZER_CHARS = 262_144;
 
 export { formatWrappedInvocation };
 
@@ -40,8 +44,9 @@ export function buildWrappedCommand(cmd, { host = 'cli', env = process.env, conf
     return { rewritten: null, mode: 'passthrough', method: cls.reason };
   }
   const windowsShell = cfg.windowsShell || 'auto';
-  if (!canWrapShell(cmd, { outerShell, windowsShell, env })) {
-    logWrap('passthrough', 'unsupported-shell');
+  const wrapFailure = explainWrapShellFailure(cmd, { outerShell, windowsShell, env });
+  if (wrapFailure) {
+    logWrap('passthrough', 'unsupported-shell', { detail: wrapFailure });
     return { rewritten: null, mode: 'passthrough', method: 'unsupported-shell' };
   }
 
@@ -188,27 +193,29 @@ export async function execFilteredCommand(command, {
   recordDebugEvent({
     host, phase: 'exec', tool: 'shell', mode: cfg.mode, cmd,
     action: res.changed ? 'compressed' : 'unchanged',
-    reason: res.reason, usedRtk: Boolean(usedRtk),
+    reason: res.reason, detail: res.detail, usedRtk: Boolean(usedRtk),
     rawChars: res.rawChars, outChars: finalText.length, savedChars: res.rawChars - finalText.length,
     rules: finalRules, durationMs, rawCache: res.rawCacheStatus, exitCode: status, rawText
   }, cfg, env);
 
-  recordStatDetached(
-    {
-      host,
-      mode: cfg.mode,
-      tool: 'shell',
-      rawChars: res.rawChars,
-      outChars: finalText.length,
-      savedChars: res.rawChars - finalText.length,
-      rules: finalRules,
-      usedRtk: Boolean(usedRtk),
-      cmd,
-      rawText,
-      cleanedText: finalText
-    },
-    env
-  );
+  const statPayload = {
+    host,
+    mode: cfg.mode,
+    tool: 'shell',
+    rawChars: res.rawChars,
+    outChars: finalText.length,
+    savedChars: res.rawChars - finalText.length,
+    rules: finalRules,
+    usedRtk: Boolean(usedRtk),
+    cmd,
+    rawText,
+    cleanedText: finalText
+  };
+  if (IS_WIN && env.OUTFOLD_SYNC_TOKENIZER !== '0' && Math.max(rawText.length, finalText.length) <= WIN_INLINE_TOKENIZER_CHARS) {
+    recordStat(statPayload, env);
+  } else {
+    recordStatDetached(statPayload, env);
+  }
   return status;
 }
 
@@ -259,23 +266,25 @@ export async function filterStdin({ host = 'cli', mode = '', cmd = '', env = pro
   recordDebugEvent({
     host, phase: 'exec', tool: 'stdin', mode: cfg.mode, cmd,
     action: res.changed ? 'compressed' : 'unchanged',
-    reason: res.reason, rawChars: res.rawChars, outChars: res.outChars, savedChars: res.savedChars,
+    reason: res.reason, detail: res.detail, rawChars: res.rawChars, outChars: res.outChars, savedChars: res.savedChars,
     rules: res.rules, durationMs, rawCache: res.rawCacheStatus, rawText
   }, cfg, env);
-  recordStatDetached(
-    {
-      host,
-      mode: cfg.mode,
-      tool: 'stdin',
-      rawChars: res.rawChars,
-      outChars: res.outChars,
-      savedChars: res.savedChars,
-      rules: res.rules,
-      cmd,
-      rawText,
-      cleanedText: res.text
-    },
-    env
-  );
+  const stdinStat = {
+    host,
+    mode: cfg.mode,
+    tool: 'stdin',
+    rawChars: res.rawChars,
+    outChars: res.outChars,
+    savedChars: res.savedChars,
+    rules: res.rules,
+    cmd,
+    rawText,
+    cleanedText: res.text
+  };
+  if (IS_WIN && env.OUTFOLD_SYNC_TOKENIZER !== '0' && Math.max(rawText.length, res.text.length) <= WIN_INLINE_TOKENIZER_CHARS) {
+    recordStat(stdinStat, env);
+  } else {
+    recordStatDetached(stdinStat, env);
+  }
   return 0;
 }

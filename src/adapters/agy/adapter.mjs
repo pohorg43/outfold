@@ -38,7 +38,11 @@ try {
     const cfg = loadConfig({ host: 'agy' });
     if (cfg.mode !== 'off') {
       const { buildWrappedCommand } = await import(${JSON.stringify(runnerUrl)});
-      const wrapped = buildWrappedCommand(String(tc.args.CommandLine), { host: 'agy', config: cfg });
+      const wrapped = buildWrappedCommand(String(tc.args.CommandLine), {
+        host: 'agy',
+        ...(process.platform === 'win32' ? { outerShell: 'powershell' } : {}),
+        config: cfg
+      });
       if (wrapped.rewritten) out = { decision: 'allow', overwrite: { ...tc.args, CommandLine: wrapped.rewritten } };
     }
   } else if (phase === 'post-tool' && !input.error && typeof input.result === 'string' && input.result.length >= 32) {
@@ -57,7 +61,7 @@ try {
         const engine = createEngine(cfg, { homeDir: HOME, saveRaw: saveRawOutput, formatRecallLabel });
         const label = inner ? \`\${tc.name}:\${inner}\` : String(tc.name || 'mcp');
         const t0 = performance.now();
-        const res = engine.process(input.result, { cmd: label });
+        const res = engine.process(input.result, { cmd: label, tool: String(tc.name || '') });
         const durationMs = performance.now() - t0;
         const wsOnly = res.changed && res.rules.length > 0 && res.rules.every((r) => r === 'trailing-ws' || r === 'col-padding');
         const applied = res.changed && !(wsOnly && res.savedChars < 16);
@@ -65,6 +69,7 @@ try {
           host: 'agy', phase: 'post-tool', tool: label, mode: cfg.mode, cmd: label,
           action: applied ? 'compressed' : 'unchanged',
           reason: applied ? res.reason : (wsOnly ? 'ws-below-threshold' : res.reason),
+          detail: res.detail,
           rawChars: res.rawChars, outChars: applied ? res.outChars : res.rawChars,
           savedChars: applied ? res.savedChars : 0,
           rules: applied ? res.rules : [], durationMs, rawCache: res.rawCacheStatus, rawText: input.result

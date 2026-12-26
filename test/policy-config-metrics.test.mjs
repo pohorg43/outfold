@@ -133,6 +133,8 @@ test('Config precedence, Tool/MCP policy, Shell policy, RTK attribution, and Tok
     for (const bypass of [
       'find . -name "*.js"',
       'git -C /repo log -n 1 -p -S foo',
+      'git log -n 10',
+      'git log',
       'grep -rn "foo" src/',
       'rg -n "foo" src/',
       'cat src/index.mjs',
@@ -150,7 +152,7 @@ test('Config precedence, Tool/MCP policy, Shell policy, RTK attribution, and Tok
       assert.equal(tryRtkRewrite(bypass, '/nonexistent/rtk'), null);
     }
     // Commands where RTK cleanly complements outfold in cascade
-    for (const ok of ['git status', 'git log -n 10', 'ls src', 'pytest -v', 'cargo test', 'docker ps', 'kubectl get pods', 'tsc --noEmit']) {
+    for (const ok of ['git status', 'git branch -a', 'ls src', 'pytest -v', 'cargo test', 'docker ps', 'kubectl get pods', 'tsc --noEmit']) {
       assert.equal(shouldDelegateToRtk(ok), true, `${ok} should delegate to rtk`);
     }
 
@@ -161,12 +163,12 @@ test('Config precedence, Tool/MCP policy, Shell policy, RTK attribution, and Tok
         const fakeRtk = path.join(tmpRtk, 'rtk');
         fs.writeFileSync(
           fakeRtk,
-          '#!/bin/sh\nif [ "$1" = "rewrite" ] && [ "$2" = "--" ]; then\n  case "$3" in\n    "git status") echo "rtk git status"; exit 3 ;;\n    "git log") echo "rtk git log"; exit 0 ;;\n    *) exit 1 ;;\n  esac\nfi\nexit 1\n',
+          '#!/bin/sh\nif [ "$1" = "rewrite" ] && [ "$2" = "--" ]; then\n  case "$3" in\n    "git status") echo "rtk git status"; exit 3 ;;\n    "git branch") echo "rtk git branch"; exit 0 ;;\n    *) exit 1 ;;\n  esac\nfi\nexit 1\n',
           { mode: 0o755 }
         );
         assert.equal(shouldDelegateToRtk('git -C /repo status -sb'), true);
         assert.equal(tryRtkRewrite('git status', fakeRtk), 'rtk git status');
-        assert.equal(tryRtkRewrite('git log', fakeRtk), 'rtk git log');
+        assert.equal(tryRtkRewrite('git branch', fakeRtk), 'rtk git branch');
         assert.equal(tryRtkRewrite('docker ps', fakeRtk), null);
       } finally {
         fs.rmSync(tmpRtk, { recursive: true, force: true });

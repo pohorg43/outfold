@@ -10,7 +10,7 @@ export const DIFF_PREVIEW_RE = /^\[diff-budget: \d+ file\(s\), \+\d+\/-\d+; non-
 export function extractDiffHunks(text) {
   const hunks = [];
   let inHunk = false;
-  for (const line of text.split('\n')) {
+  for (const line of text.replace(/\r\n/g, '\n').split('\n')) {
     if (line.startsWith('@@ ')) {
       inHunk = true;
       hunks.push(line);

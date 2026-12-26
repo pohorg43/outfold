@@ -12,13 +12,15 @@ const TRIVIAL_BUILTIN_RE =
 
 export function stripLeadingEnv(cmd) {
   let cur = String(cmd || '').trim();
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 8; i++) {
     const next = cur
-      .replace(/^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/, '')
-      .replace(/^unset\s+(?:-[fv]\s+)?[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)*\s*(?:&&|;)\s*/, '')
-      .replace(/^env\s+(?:(?:-u(?:\s*\S+)|--unset(?:=|\s+)\S+|[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|\S+))\s+)+/, '')
-      .replace(/^export\s+(?:[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|\S+)\s*)+(?:&&|;)\s*/, '')
-      .replace(/^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|\S+)\s*(?:&&|;|\s+)/, '')
+      .replace(/^(?:cd|Set-Location|Push-Location|sl|pushd)\s+(?:-(?:Path|LiteralPath)\s+)?(?:"[^"]*"|'[^']*'|[^"'\s]\S*)(?:\s*(?:&&|;)\s*|$)/i, '')
+      .replace(/^umask\s+[0-7]+(?:\s*(?:&&|;)\s*|$)/i, '')
+      .replace(/^\$env:[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:"(?:`|\\.|[^"])*"|'(?:''|[^'])*'|\$[A-Za-z0-9_:.]+|[^"'\s;|]+)(?:\s*(?:&&|;)\s*|$)/i, '')
+      .replace(/^unset\s+(?:-[fv]\s+)?[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)*(?:\s*(?:&&|;)\s*|$)/, '')
+      .replace(/^env\s+(?:(?:-u(?:\s*\S+)|--unset(?:=|\s+)\S+|[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|[^"'\s]\S*))\s+)+/, '')
+      .replace(/^export\s+(?:[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|[^"'\s]\S*)\s*)+(?:\s*(?:&&|;)\s*|$)/, '')
+      .replace(/^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|[^"'\s;|]+)(?:\s*(?:&&|;)\s*|\s+|$)/, '')
       .replace(/^time\s+/, '');
     if (next === cur) break;
     cur = next;
@@ -38,6 +40,20 @@ export function splitTopLevelSegments(cmd) {
       if (ch === '\\' && quote === '"' && i + 1 < cmd.length) cur += cmd[++i];
       else if (ch === quote) quote = '';
       continue;
+    }
+    // Fold unquoted POSIX `\<newline>` line continuations into spaces so multi-line
+    // CLI invocations do not split flags or trailing `\` into bogus segments.
+    if (ch === '\\') {
+      if (cmd[i + 1] === '\n') {
+        cur += ' ';
+        i++;
+        continue;
+      }
+      if (cmd[i + 1] === '\r' && cmd[i + 2] === '\n') {
+        cur += ' ';
+        i += 2;
+        continue;
+      }
     }
     if (ch === '"' || ch === "'") {
       quote = ch;

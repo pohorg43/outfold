@@ -44,7 +44,7 @@ export function apply(ctx) {
       const primary = selectText(content);
       if (!primary || primary.index === -1) return decision;
       const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
-      const cmd = String(args.command ?? args.cmd ?? args.pattern ?? args.path ?? '').slice(0, 140);
+      const cmd = String(args.command ?? args.cmd ?? args.pattern ?? args.path ?? '').slice(0, 320);
       const text = filterText('dsh', exec?.name, args, primary.text, cmd);
       if (!text) return decision;
       const nextContent = [...content];

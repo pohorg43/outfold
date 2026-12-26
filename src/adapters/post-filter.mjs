@@ -8,16 +8,22 @@ import { evaluateToolPolicy } from '../policy/tool-policy.mjs';
 import { MAX_SYNC_TOKENIZER_CHARS } from '../metrics/tokenizer.mjs';
 import { formatRecallLabel, recordDebugEvent, recordStat, recordStatDetached, saveRawOutput } from '../storage/index.mjs';
 
-const marked = text => detectAlreadyFiltered(text) || /^  \.\.\. \(×\d+ more identical lines\)$/m.test(text);
+const outfoldMarked = text =>
+  detectAlreadyFiltered(text) === 'outfold' ||
+  /^  \.\.\. \(×\d+ more identical lines\)$/m.test(text) ||
+  /^\[outfold:prompt-injection\b/m.test(text) ||
+  /\[REDACTED:[a-z0-9-]+\]/.test(text);
 
-// null means a marked result; index -1 means there was no text block.
+// null means a result already processed by outfold; index -1 means there was no text block.
+// Foreign markers (`[... omitted by tokf]`, `Full output saved:`) still enter `filterText`
+// so `engine.process` runs Privacy Shield before declining re-folding.
 export function selectText(content) {
-  if (typeof content === 'string') return marked(content) ? null : { text: content, index: -1 };
+  if (typeof content === 'string') return outfoldMarked(content) ? null : { text: content, index: -1 };
   let index = -1, text;
   if (Array.isArray(content)) {
     for (const [i, item] of content.entries()) {
       if (item?.type !== 'text' || typeof item.text !== 'string') continue;
-      if (marked(item.text)) return null;
+      if (outfoldMarked(item.text)) return null;
       if (index < 0 || item.text.length > text.length) {
         index = i;
         text = item.text;
@@ -28,7 +34,7 @@ export function selectText(content) {
 }
 
 export function filterText(host, tool, args, rawText, cmd, preserveJson = false) {
-  if (!rawText || rawText.length < 32 || marked(rawText)) return null;
+  if (!rawText || rawText.length < 32 || outfoldMarked(rawText)) return null;
   const cfg = loadConfig({ host });
   const toolName = String(tool || '');
   const innerToolName = String(args?.ToolName ?? args?.toolName ?? args?.tool_name ?? '');
@@ -51,7 +57,7 @@ export function filterText(host, tool, args, rawText, cmd, preserveJson = false)
   const durationMs = performance.now() - t0;
   recordDebugEvent({
     host, phase: 'post-tool', tool: toolName || 'unknown', mode: cfg.mode, cmd,
-    action: res.changed ? 'compressed' : 'unchanged', reason: res.reason,
+    action: res.changed ? 'compressed' : 'unchanged', reason: res.reason, detail: res.detail,
     rawChars: res.rawChars, outChars: res.outChars, savedChars: res.savedChars,
     rules: res.rules, durationMs, rawCache: res.rawCacheStatus, rawText
   }, cfg);

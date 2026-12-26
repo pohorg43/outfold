@@ -228,7 +228,8 @@ export function formatStatsLines(report) {
         const p = r.rawChars > 0 ? Math.round((r.savedChars / r.rawChars) * 100) : 0;
         const tok = r.tokenStatus === 'exact' ? `-${fmtInt(r.savedTokens)} cl100k` : `~${fmtInt(r.savedChars / CHARS_PER_TOKEN_EST)} est`;
         const ruleList = [...(r.usedRtk ? ['rtk+'] : []), ...(r.rules || []).slice(0, 3)].join(',');
-        lines.push(`  ${S.mint}${tok}${S.reset} (-${p}%) [${ruleList}] ${S.dim}${r.cmd || r.tool}${S.reset}`);
+        const preview = String(r.cmd || r.tool || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+        lines.push(`  ${S.mint}${tok}${S.reset} (-${p}%) [${ruleList}] ${S.dim}${preview}${S.reset}`);
       }
     }
     if (lowSavings.length) {

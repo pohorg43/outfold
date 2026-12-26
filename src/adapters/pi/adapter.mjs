@@ -24,7 +24,7 @@ export default function (pi: any) {
       const { selectText, filterText } = await import(${JSON.stringify(postUrl)})
       const primary = selectText(content)
       if (!primary || primary.index === -1) return
-      const cmd = String(event.input?.command ?? event.input?.pattern ?? event.input?.path ?? "").slice(0, 140)
+      const cmd = String(event.input?.command ?? event.input?.pattern ?? event.input?.path ?? "").slice(0, 320)
       const text = filterText("pi", event.toolName, event.input, primary.text, cmd)
       if (!text) return
       const nextContent = [...content]

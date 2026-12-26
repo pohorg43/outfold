@@ -18,7 +18,7 @@ function cmdPreview(args: unknown): string {
   if (!args || typeof args !== "object") return ""
   const r = args as Record<string, unknown>
   const v = r.command ?? r.cmd ?? r.url ?? r.pattern ?? r.query ?? r.path ?? ""
-  return String(v).replace(/\\s+/g, " ").trim().slice(0, 140)
+  return String(v).replace(/\\r\\n/g, "\\n").replace(/[ \\t]+/g, " ").trim().slice(0, 320)
 }
 
 const plugin = {

@@ -385,6 +385,60 @@ export function foldRepeatedSymbols(text, rules) {
  * into a compact dictionary (`[$V1 = ...]`) when net byte savings >= 120 B.
  * Skipped on NDJSON streams so strict NDJSON stays 100% valid JSONL.
  */
+/**
+ * Conservative lower-bound estimate of `cl100k_base` BPE tokens for dictionary guards.
+ * Prevents char-shrinking rules (`$V1`, `$C1`, `[prefix ...]`) from expanding BPE tokens
+ * when replacing long whitespace runs (`16 spaces` = 1 token) or 2 common English BPE words
+ * (`production-cluster` = 2 tokens, `"authentication_provider"` = 3 tokens in context).
+ */
+function estimateMinBpeTokens(raw, { quoted = false } = {}) {
+  let s = String(raw || '');
+  if (!s) return 0;
+  let quoteBonus = 0;
+  if (quoted && s.length >= 2 && ((s[0] === '"' && s.at(-1) === '"') || (s[0] === "'" && s.at(-1) === "'"))) {
+    s = s.slice(1, -1);
+    // Opening quote often merges with `=`/`,`, closing quote merges with `\n`/`,` -> at most +1 net token.
+    quoteBonus = 1;
+  }
+  let tokens = quoteBonus;
+  let punct = 0;
+  for (let i = 0; i < s.length; ) {
+    const ch = s[i];
+    if (ch === ' ' || ch === '\t') {
+      let j = i + 1;
+      while (j < s.length && (s[j] === ' ' || s[j] === '\t')) j++;
+      // BPE merges up to 16-32 consecutive spaces into 1 token (and space+word often merges).
+      if (j - i >= 2) tokens += Math.ceil((j - i) / 16);
+      i = j;
+      continue;
+    }
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
+      let j = i + 1;
+      let camelSplits = 0;
+      while (j < s.length && ((s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= 'a' && s[j] <= 'z'))) {
+        if (s[j] >= 'A' && s[j] <= 'Z' && s[j - 1] >= 'a' && s[j - 1] <= 'z') camelSplits++;
+        j++;
+      }
+      // Common English words up to ~14 chars (`authentication`, `configuration`) are 1 BPE token.
+      tokens += Math.max(1 + camelSplits, Math.ceil((j - i) / 14));
+      i = j;
+      continue;
+    }
+    if (ch >= '0' && ch <= '9') {
+      let j = i + 1;
+      while (j < s.length && s[j] >= '0' && s[j] <= '9') j++;
+      tokens += Math.ceil((j - i) / 3);
+      i = j;
+      continue;
+    }
+    punct++;
+    i++;
+  }
+  // Single separators (`-`, `_`, `.`, `/`) frequently merge with the following subword in BPE.
+  tokens += Math.floor(punct / 2);
+  return tokens;
+}
+
 export function foldRepeatedLiterals(text, rules) {
   if (text.length < 180 || text.includes('$V1') || text.includes('${V1}')) return text;
 
@@ -481,6 +535,10 @@ export function foldRepeatedLiterals(text, rules) {
     const repl = needsBraces ? bracedTag : plainTag;
     const actualSav = (item.lit.length - repl.length) * actualCnt - (item.lit.length + 10);
     if (actualSav < item.minSav) continue;
+    const isQuoted = item.lit[0] === '"' || item.lit[0] === "'";
+    const estTok = estimateMinBpeTokens(item.lit, { quoted: isQuoted });
+    const tagTok = needsBraces ? 5 : 3;
+    if ((estTok - tagTok) * actualCnt - (estTok + 6) < 3) continue;
 
     cur = pieces.join(repl);
     chosen.push(item.lit);
@@ -1245,8 +1303,12 @@ export function foldDelimitedTableDict(lines, rules) {
   }
 
   const ranked = [...cellCounts.entries()]
-    .map(([val, cnt]) => ({ val, cnt, sav: (val.length - 4) * cnt - (val.length + 12) }))
-    .filter((x) => x.cnt >= 4 && x.sav >= 120)
+    .map(([val, cnt]) => {
+      const estTok = estimateMinBpeTokens(val);
+      const tokSav = (estTok - 3) * cnt - (estTok + 6);
+      return { val, cnt, sav: (val.length - 4) * cnt - (val.length + 12), tokSav };
+    })
+    .filter((x) => x.cnt >= 4 && x.sav >= 120 && x.tokSav >= 3)
     .sort((a, b) => b.sav - a.sav);
 
   const valMap = new Map();
@@ -1398,7 +1460,7 @@ export function foldRepeatedLinePrefixes(lines, rules) {
       continue;
     }
     let pfx = longestWsBoundedPrefix(cur, lines[i + 1]);
-    if (pfx.length < 16 || PREFIX_SKIP_LINE_RE.test(lines[i + 1]) || PREFIX_DIAG_PROTECT_RE.test(lines[i + 1])) {
+    if (pfx.length < 16 || pfx.trim().length < 10 || PREFIX_SKIP_LINE_RE.test(lines[i + 1]) || PREFIX_DIAG_PROTECT_RE.test(lines[i + 1])) {
       out.push(cur);
       i++;
       continue;
@@ -1410,7 +1472,7 @@ export function foldRepeatedLinePrefixes(lines, rules) {
       const lj = lines[j];
       if (lj.length < 20 || PREFIX_SKIP_LINE_RE.test(lj) || PREFIX_DIAG_PROTECT_RE.test(lj)) break;
       const nextPfx = longestWsBoundedPrefix(bestPfx, lj);
-      if (nextPfx.length < 16) break;
+      if (nextPfx.length < 16 || nextPfx.trim().length < 10) break;
       if (cur.length - nextPfx.length < 2 || lj.length - nextPfx.length < 2) break;
       bestPfx = nextPfx;
       j++;
@@ -1428,7 +1490,9 @@ export function foldRepeatedLinePrefixes(lines, rules) {
         origLen += lines[k].length + 1;
       }
       const estSav = (bestPfx.length - 2) * runLen - (bestPfx.length + 18);
-      if (valid && estSav >= 120) {
+      const pfxTok = estimateMinBpeTokens(bestPfx);
+      const estTokSav = (pfxTok - 1) * runLen - (pfxTok + 8);
+      if (valid && estSav >= 120 && estTokSav >= 3) {
         const hdr = `[prefix (${runLen} lines) | ${bestPfx}]`;
         const body = [];
         let newLen = hdr.length + 1;

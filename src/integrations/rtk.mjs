@@ -23,11 +23,11 @@ const RTK_CANDIDATE_RE =
   /^(?:(?:\.{1,2}[/\\]|[/\\]|(?:[A-Za-z]:[/\\]))?(?:[^\s/\\]+[/\\])*)?(?:(?:ls|tree|git|gh|glab|gt|printenv|wget|docker|kubectl|oc|aws|psql|pnpm|npm|npx|yarn|bun|bunx|deno|pytest|cargo|go|golangci-lint|jest|vitest|playwright|ctest|dotnet|prisma|mypy|ruff|sqlfluff|eslint|prettier|tsc|ng|next|nix|gradlew|mvn|mvnd|mvnw|sbt|uv|pip|pip3|rspec|rubocop|rake)(?:\.exe|\.cmd|\.bat)?(?=\s|$)|env(?:\.exe|\.cmd|\.bat)?$)/i;
 
 // Segments where `outfold` MUST own compression (never delegate to `rtk rewrite`):
-// - lossless local tools (`find`, `grep`/`rg`, `cat`/`head`/`tail`, `diff`, `wc`, `curl`, `git diff`, `git log -p`, `ls -l*`)
+// - lossless / higher-signal local tools (`find`, `grep`/`rg`, `cat`/`head`/`tail`, `diff`, `wc`, `curl`, `git diff`, `git log`, `ls -l*`)
 // - machine-readable / structured flags where RTK either corrupts output or spawns for 0% passthrough
 //   (`cargo test -- --format json|junit`, `gh --json/--jq/--template`, `go test -bench`)
 const RTK_BYPASS_SEGMENT_RE =
-  /^(?:(?:\.{1,2}[/\\]|[/\\]|(?:[A-Za-z]:[/\\]))?(?:[^\s/\\]+[/\\])*)?(?:(?:find|grep|egrep|fgrep|rg|ast-grep|cat|head|tail|diff|wc|curl)(?:\.exe)?(?=\s|$)|git(?:\.exe)?\s+(?:(?:-[Cc]\s+\S+|-\S+)\s+)*(?:diff(?=\s|$)|log(?:\s+.*)?\s(?:-p\b|--patch\b))|ls(?:\.exe)?\s+(?:.*\s)?-[a-zA-Z]*l|cargo(?:\.exe)?\s+(?:.*\s)?test\b.*--\s+.*--format(?:=|\s+)(?:json|junit)\b|gh(?:\.exe)?\s+.*(?:--json(?:=|\s|$)|--jq(?:=|\s|$)|--template(?:=|\s|$)|(?:^|\s)-[qt](?:\s|$))|go(?:\.exe)?\s+test\b.*(?:^|\s)-bench(?:=|\s|$|\S))/i;
+  /^(?:(?:\.{1,2}[/\\]|[/\\]|(?:[A-Za-z]:[/\\]))?(?:[^\s/\\]+[/\\])*)?(?:(?:find|grep|egrep|fgrep|rg|ast-grep|cat|head|tail|diff|wc|curl)(?:\.exe)?(?=\s|$)|git(?:\.exe)?\s+(?:(?:-[Cc]\s+\S+|-\S+)\s+)*(?:diff(?=\s|$)|log(?=\s|$))|ls(?:\.exe)?\s+(?:.*\s)?-[a-zA-Z]*l|cargo(?:\.exe)?\s+(?:.*\s)?test\b.*--\s+.*--format(?:=|\s+)(?:json|junit)\b|gh(?:\.exe)?\s+.*(?:--json(?:=|\s|$)|--jq(?:=|\s|$)|--template(?:=|\s|$)|(?:^|\s)-[qt](?:\s|$))|go(?:\.exe)?\s+test\b.*(?:^|\s)-bench(?:=|\s|$|\S))/i;
 
 // Positional / line-oriented pipe consumers: rewriting the upstream producer with RTK
 // alters columns/headers before the consumer sees them (e.g. `git log | awk ...`, `docker ps | cut ...`).

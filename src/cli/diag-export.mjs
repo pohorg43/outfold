@@ -13,7 +13,7 @@ import zlib from 'node:zlib';
 import { findExecutable } from '../adapters/runtime.mjs';
 import { resolveHome } from '../config/paths.mjs';
 import { getDebugLogStats, readDebugEvents } from '../storage/debug-log.mjs';
-import { describeCommandBucket, readRecentRows } from '../storage/stats-store.mjs';
+import { describeCommandBucket, readRecentRows, sanitizeBucketLabel } from '../storage/stats-store.mjs';
 
 const CRC_TABLE = (() => {
   const tbl = new Uint32Array(256);
@@ -289,13 +289,77 @@ function timestampSlug(date = new Date()) {
   return `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}-${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}`;
 }
 
+export function summarizeDiagnostics(rows = [], debugEvents = []) {
+  const tokenStatus = {};
+  let tokenExpandedRows = 0;
+  for (const r of rows) {
+    const st = r?.tokenStatus || 'null';
+    tokenStatus[st] = (tokenStatus[st] || 0) + 1;
+    if (typeof r?.savedTokens === 'number' && r.savedTokens < 0) tokenExpandedRows++;
+  }
+
+  const shellPreTool = { total: 0, wrapped: 0, rtkWrapped: 0, passthrough: 0, wrapPct: 0, byReason: {} };
+  const postAndExec = { total: 0, compressed: 0, unchanged: 0, byReason: {} };
+  const durations = [];
+
+  for (const d of debugEvents) {
+    if (!d || typeof d !== 'object') continue;
+    const reasonKey = d.detail ? `${d.reason || 'unknown'}:${d.detail}` : (d.reason || 'unknown');
+    if (d.phase === 'pre-tool') {
+      shellPreTool.total++;
+      if (d.action === 'wrapped' || d.action === 'rtk+outfold') {
+        shellPreTool.wrapped++;
+        if (d.action === 'rtk+outfold' || d.usedRtk) shellPreTool.rtkWrapped++;
+      } else {
+        shellPreTool.passthrough++;
+      }
+      shellPreTool.byReason[reasonKey] = (shellPreTool.byReason[reasonKey] || 0) + 1;
+    } else {
+      postAndExec.total++;
+      if (d.action === 'compressed') postAndExec.compressed++;
+      else postAndExec.unchanged++;
+      postAndExec.byReason[reasonKey] = (postAndExec.byReason[reasonKey] || 0) + 1;
+    }
+    if (typeof d.durationMs === 'number' && Number.isFinite(d.durationMs)) {
+      durations.push(d.durationMs);
+    }
+  }
+  if (shellPreTool.total > 0) {
+    shellPreTool.wrapPct = Number(((shellPreTool.wrapped / shellPreTool.total) * 100).toFixed(1));
+  }
+  durations.sort((a, b) => a - b);
+  const pct = (p) => (durations.length ? durations[Math.min(durations.length - 1, Math.floor(durations.length * p))] : 0);
+
+  return {
+    tokenStatus,
+    tokenExpandedRows,
+    shellPreTool,
+    postAndExec,
+    durationMs: {
+      count: durations.length,
+      p50: pct(0.5),
+      p95: pct(0.95),
+      max: durations.length ? durations[durations.length - 1] : 0
+    }
+  };
+}
+
 export function buildDiagnosticsPayload({ statsReport, doctorReport, maxRows = 500, env = process.env, now = new Date() }) {
   const homeDir = resolveHome(env);
   const recentRaw = readRecentRows(maxRows, env);
   const rows = recentRaw.map(anonymizeStatRow).filter(Boolean);
-  const debugEvents = readDebugEvents(maxRows, env);
+  const debugEvents = readDebugEvents(maxRows, env).map((e) => (
+    e && typeof e === 'object' && typeof e.bucket === 'string'
+      ? { ...e, bucket: sanitizeBucketLabel(e.bucket) }
+      : e
+  ));
   const debugStats = getDebugLogStats(env);
   const shellRaw = env.SHELL || env.ComSpec || env.COMSPEC || '';
+  const lowSavings = (statsReport.lowSavings || []).map((b) => (
+    b && typeof b === 'object' && typeof b.bucket === 'string'
+      ? { ...b, bucket: sanitizeBucketLabel(b.bucket) }
+      : b
+  ));
 
   const report = {
     schemaVersion: 1,
@@ -313,7 +377,8 @@ export function buildDiagnosticsPayload({ statsReport, doctorReport, maxRows = 5
     doctor: sanitizeDoctor(doctorReport, homeDir),
     config: sanitizeConfig(statsReport.config),
     totals: statsReport.totals,
-    lowSavings: statsReport.lowSavings || [],
+    lowSavings,
+    debugSummary: summarizeDiagnostics(rows, debugEvents),
     recentSummary: rows.slice(-20).reverse(),
     cache: {
       enabled: Boolean(statsReport.config?.rawCache?.enabled),

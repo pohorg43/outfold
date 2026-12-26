@@ -9,10 +9,10 @@
  */
 
 import { classifyContent, computeDiffLineMask, isBinaryBuffer } from './classify.mjs';
-import { hasSensitiveLayout } from './spans.mjs';
+import { explainSensitiveLayout } from './spans.mjs';
 import { DIFF_PREVIEW_RE, enforcePostGuards, keepsJsonBlocks } from './guards.mjs';
 import { createRuleGate, CATEGORIES, OPT_IN_RULES, ALL_RULES, CATEGORY_IDS, RULE_TO_CATEGORY } from './registry.mjs';
-import { detectAlreadyFiltered } from '../policy/foreign-filters.mjs';
+import { explainAlreadyFiltered } from '../policy/foreign-filters.mjs';
 
 import { ANSI_RE, DIVIDER_RE, collapseTerminalRedraws, foldCarriageReturns, foldLongLine, trimTrailingHorizWs, collapsePaddingOutsideQuotes, collapseDotLeaders, foldLsLongListings, revealHiddenUnicode } from '../rules/terminal.mjs';
 import { redactSecrets, redactCredentialFileMatches, detectHiddenPromptInjection } from '../rules/privacy.mjs';
@@ -42,7 +42,7 @@ export function createEngine(config = {}, deps = {}) {
 
   function process(rawText, ctx = {}) {
     if (typeof rawText !== 'string' || !rawText.length) {
-      return { text: rawText || '', changed: false, rawChars: 0, outChars: 0, savedChars: 0, rules: [], rawPath: '' };
+      return { text: rawText || '', changed: false, rawChars: 0, outChars: 0, savedChars: 0, rules: [], rawPath: '', reason: 'empty', rawCacheStatus: 'none' };
     }
     const rawChars = rawText.length;
     const mode = ctx.mode || config.mode || 'smart';
@@ -65,7 +65,7 @@ export function createEngine(config = {}, deps = {}) {
 
     // Budgets are soft targets. Report actual excess after all markers and guards,
     // without appending diagnostics to protected JSON, patches or source literals.
-    const finish = (output, reason) => {
+    const finish = (output, reason, detail = '') => {
       // The cache can be evicted during post-processing (e.g. a later hook).
       // Let storage check its own handle; the engine never opens paths itself.
       if (output !== rawText && rawPath && typeof rawInfo?.isAvailable === 'function') {
@@ -81,7 +81,9 @@ export function createEngine(config = {}, deps = {}) {
       }
       const changed = output !== rawText;
       const finalReason = changed
-        ? (rules.has('head-tail-fold') || rules.has('diff-budget') ? 'budget-folded' : 'rules-applied')
+        ? (reason === 'privacy-shield'
+            ? 'privacy-shield'
+            : (rules.has('head-tail-fold') || rules.has('diff-budget') ? 'budget-folded' : 'rules-applied'))
         : (reason || 'no-rule-matched');
       const rawCacheStatus = changed && rawPath
         ? 'saved'
@@ -91,7 +93,8 @@ export function createEngine(config = {}, deps = {}) {
       const result = {
         text: output, changed, rawChars, outChars: output.length, savedChars: rawChars - output.length,
         rules: changed ? [...rules] : [], rawPath: changed ? rawPath : '',
-        reason: finalReason, rawCacheStatus
+        reason: finalReason, rawCacheStatus,
+        ...(detail ? { detail } : {})
       };
       if (ctx._subChunk) {
         result.needsRawRecall = changed && needsRawRecall;
@@ -118,25 +121,48 @@ export function createEngine(config = {}, deps = {}) {
 
     let privacyBaseText = rawText;
     let privacyTouched = false;
-    const unchanged = (reason = 'protected-input') => (
+    const unchanged = (reason = 'protected-input', detail = '') => (
       privacyTouched && privacyBaseText !== rawText
-        ? finish(privacyBaseText, 'privacy-shield')
-        : finish(rawText, reason)
+        ? finish(privacyBaseText, 'privacy-shield', detail || reason)
+        : finish(rawText, reason, detail)
     );
     if (mode === 'off') return unchanged('mode-off');
 
-    // Code Mode protection: leave valid whole JSON byte-for-byte intact
+    // Run Privacy Shield BEFORE early layout/spill/JSON exits so fenced code blocks,
+    // foreign filter markers (`[... omitted by tokf]`, `Full output saved:`), or
+    // Code Mode JSON can never smuggle unredacted secrets or hidden prompt injections.
+    if (doPromptInj && ctx.preserveJson !== true) {
+      const pi = detectHiddenPromptInjection(text, rules);
+      if (pi.warned) {
+        text = pi.text;
+        privacyTouched = true;
+      }
+    }
+    if (doSecretRedact) {
+      const sr = redactSecrets(text, rules);
+      if (sr.count > 0) {
+        text = sr.text;
+        privacyTouched = true;
+      }
+    }
+    if (privacyTouched) privacyBaseText = text;
+
+    // Code Mode protection: leave valid whole JSON byte-for-byte intact (apart from secret redaction)
     if (ctx.preserveJson === true) {
       try {
-        JSON.parse(rawText);
+        JSON.parse(text);
         return unchanged('protected-json');
       } catch {}
     }
 
     // Idempotency & foreign-plugin coexistence: never re-fold already-filtered outputs
-    if (DIFF_PREVIEW_RE.test(rawText)) return unchanged('already-filtered');
-    if (!ctx.allowRefold && detectAlreadyFiltered(rawText)) return unchanged('already-filtered');
-    if (hasSensitiveLayout(rawText, ctx.cmd)) return unchanged('protected-layout');
+    if (DIFF_PREVIEW_RE.test(rawText)) return unchanged('already-filtered', 'diff-preview');
+    if (!ctx.allowRefold) {
+      const alreadyKind = explainAlreadyFiltered(rawText);
+      if (alreadyKind) return unchanged('already-filtered', alreadyKind);
+    }
+    const layoutKind = explainSensitiveLayout(rawText, ctx.cmd);
+    if (layoutKind) return unchanged('protected-layout', layoutKind);
 
     // Only the outermost call can persist the original, at most once even if a
     // guard rejects a candidate. A disabled or failed write is not a raw link.
@@ -195,25 +221,9 @@ export function createEngine(config = {}, deps = {}) {
       return lines;
     };
 
-    // Phase 2a: Pre-strip Privacy Shield, terminal redraws (ESC[K]/\b), ANSI, hidden-unicode, \r progress
-    if (doPromptInj) {
-      const pi = detectHiddenPromptInjection(text, rules);
-      if (pi.warned) {
-        text = pi.text;
-        privacyTouched = true;
-      }
-    }
-    if (doSecretRedact) {
-      const sr = redactSecrets(text, rules);
-      if (sr.count > 0) {
-        text = sr.text;
-        privacyTouched = true;
-      }
-    }
-    if (privacyTouched) privacyBaseText = text;
-
+    // Phase 2a: Terminal redraws (ESC[K]/\b), ANSI, hidden-unicode, \r progress
     if (mode === 'smart' && allow('ansi') && allow('cr-progress') && (text.includes('\b') || /\x1b\[[012]?K/.test(text))) {
-      if (!classifyContent(text, ctx).hasDiffMarkers) {
+      if (!classifyContent(text.replace(/\r\n/g, '\n'), ctx).hasDiffMarkers) {
         const redrawn = collapseTerminalRedraws(text);
         if (redrawn !== text) {
           rules.add('cr-progress');
@@ -235,18 +245,18 @@ export function createEngine(config = {}, deps = {}) {
         text = revealed;
       }
     }
-    if (text.includes('\r')) {
-      if (classifyContent(text, ctx).hasDiffMarkers) return unchanged();
+    if (/\r(?!\n)/.test(text)) {
+      if (classifyContent(text.replace(/\r\n/g, '\n'), ctx).hasDiffMarkers) return unchanged('protected-input', 'diff-cr');
       if (mode === 'smart' && allow('cr-progress')) {
         const normalized = foldCarriageReturns(text);
         // CRLF has already been consumed; any remaining CR is an unknown frame.
-        if (normalized.includes('\r')) return unchanged();
+        if (normalized.includes('\r')) return unchanged('protected-input', 'unknown-cr');
         if (normalized !== text) {
           rules.add('cr-progress');
           text = normalized;
         }
-      } else if (/\r(?!\n)/.test(text)) {
-        return unchanged();
+      } else {
+        return unchanged('protected-input', 'bare-cr');
       }
     }
 
@@ -278,6 +288,10 @@ export function createEngine(config = {}, deps = {}) {
     ) {
       return unchanged();
     }
+
+    // Normalize plain Windows CRLF line endings before line-oriented classification & rules
+    // WITHOUT crediting `cr-progress`. If no actual rule matches, post-guards return `rawText` verbatim.
+    if (text.includes('\r\n')) text = text.replace(/\r\n/g, '\n');
 
     // Phase 1: Classify non-JSON content
     const cls = classifyContent(text, ctx);
@@ -345,15 +359,46 @@ export function createEngine(config = {}, deps = {}) {
         }
         // Never re-parse independent commands as a single git log or table, even
         // when their individual transformations all declined the input.
+        const preBudgetRules = new Set(rules);
+        const preBudgetRawPath = rawPath;
+        const preBudgetRawLabel = rawLabel;
         const merged = budgetLines(stitched.join('\n').split('\n'), { compound: true });
         let candidate = merged.join('\n');
         if (hadTrailingNewline && !candidate.endsWith('\n')) candidate += '\n';
-        const guard = enforcePostGuards(rawText, candidate, {
+        let guard = enforcePostGuards(rawText, candidate, {
           isDiff: cls.hasDiffMarkers,
           hadRules: rules.size > 0,
           allowExpansion: privacyTouched,
           allowDiffRedaction: privacyTouched
         });
+        // If middle-budget truncation cut through an embedded diff hunk in a mixed
+        // compound output, fall back to the compressed `stitched` sections without
+        // middle-omission so non-diff logs stay compressed while diff hunks stay intact.
+        if (!guard.ok && guard.reason === 'diff-hunk-mutated' && preBudgetRules.size > 0) {
+          rules.clear();
+          for (const r of preBudgetRules) rules.add(r);
+          rawPath = preBudgetRawPath;
+          rawLabel = preBudgetRawLabel;
+          let unbudgetedLines = stitched.join('\n').split('\n');
+          if (needsRawRecall) {
+            const label = recallLabel(false, true);
+            if (rawPath) rawLabel = label;
+            if (label) {
+              const trailing = unbudgetedLines.at(-1) === '';
+              unbudgetedLines = trailing
+                ? [...unbudgetedLines.slice(0, -1), `[${label}]`, '']
+                : [...unbudgetedLines, `[${label}]`];
+            }
+          }
+          let unbudgeted = unbudgetedLines.join('\n');
+          if (hadTrailingNewline && !unbudgeted.endsWith('\n')) unbudgeted += '\n';
+          guard = enforcePostGuards(rawText, unbudgeted, {
+            isDiff: true,
+            hadRules: rules.size > 0,
+            allowExpansion: privacyTouched,
+            allowDiffRedaction: privacyTouched
+          });
+        }
         if (guard.ok) return finish(guard.text, 'section-context');
         return unchanged(guard.reason);
       }

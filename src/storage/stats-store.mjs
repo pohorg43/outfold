@@ -124,8 +124,58 @@ export function readRecentRows(limit = 50, env = process.env) {
   }
 }
 
-const SETUP_SEG_RE = /^(?:set\b|cd\b|mkdir\b|chmod\b|chown\b|rm\b|cp\b|mv\b|touch\b|export\b|unset\b|true\b|echo\b|printf\b|[A-Za-z_][A-Za-z0-9_]*=)/i;
+const SETUP_SEG_RE = /^(?:set\b|umask\b|cd\b|set-location\b|push-location\b|pop-location\b|mkdir\b|chmod\b|chown\b|rm\b|cp\b|mv\b|touch\b|export\s+\S+=|unset\b|remove-item\s+env:|true\b|:\s*$|echo\b|printf\b|done\s*$|fi\s*$|\$env:[A-Za-z_][A-Za-z0-9_]*\s*=|[A-Za-z_][A-Za-z0-9_]*=)/i;
+const PS_VAR_ASSIGN_RE = /^\$(?!env:)[A-Za-z_][A-Za-z0-9_]*\s*=\s*(.+)$/i;
+const NON_EXEC_EXT_RE = /\.(?:zip|tar|gz|tgz|bz2|xz|zst|7z|rar|json|jsonl|ndjson|ya?ml|toml|xml|csv|tsv|txt|log|md|pdf|png|jpe?g|webp|gif|svg|db|sqlite3?|lock|bak|tmp)$/i;
 const SUBCMD_BINS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'git', 'gh', 'cargo', 'docker', 'kubectl', 'adb', 'go', 'dotnet', 'pip', 'pip3', 'uv']);
+
+function cleanExecutableToken(tok) {
+  return String(tok || '')
+    .replace(/^['"(]+|['")]+$/g, '')
+    .replace(/^.*[\\/]/, '')
+    .replace(/\.(?:exe|cmd|bat)$/i, '')
+    .toLowerCase();
+}
+
+function isBogusVerbToken(tok) {
+  if (!tok) return true;
+  if (tok === '\\' || tok === ':' || tok === '[' || tok === ']' || tok === '{' || tok === '}') return true;
+  if (tok.startsWith('-')) return true;
+  if (NON_EXEC_EXT_RE.test(tok)) return true;
+  return false;
+}
+
+export function sanitizeBucketLabel(bucket) {
+  const raw = String(bucket || '').trim();
+  if (!raw) return '(unknown)';
+  const parts = raw.split(/\s*\+\s*/).filter(Boolean);
+  const kept = [];
+  let hadEnv = false;
+  let hadVar = false;
+  let hadHeredoc = false;
+  for (const p of parts) {
+    const t = p.trim();
+    if (/^\$env:/i.test(t)) {
+      hadEnv = true;
+      continue;
+    }
+    if (t.startsWith('$')) {
+      hadVar = true;
+      continue;
+    }
+    if (t === '@' || t === "@'" || t === '@"') {
+      hadHeredoc = true;
+      continue;
+    }
+    if (isBogusVerbToken(t)) continue;
+    if (!kept.includes(t)) kept.push(t);
+  }
+  if (kept.length) return kept.join(' + ');
+  if (hadEnv) return '(ps-env)';
+  if (hadVar) return '(ps-var)';
+  if (hadHeredoc) return '(heredoc)';
+  return '(script)';
+}
 
 export function describeCommandBucket(rawCmd, tool = 'shell') {
   const t = String(tool || 'shell').toLowerCase();
@@ -137,18 +187,66 @@ export function describeCommandBucket(rawCmd, tool = 'shell') {
 
   const segs = splitTopLevelSegments(s);
   const verbs = [];
+  let sawPsEnv = false;
+  let sawPsVar = false;
+  let sawHeredoc = false;
+
   for (const seg of segs) {
     let clean = stripLeadingEnv(seg).replace(/^rtk(?:\.exe)?\s+(?:bypass\s+)?/i, '').trim();
-    if (!clean || clean.startsWith('#') || SETUP_SEG_RE.test(clean)) continue;
+    // Unwrap shell loop/branch keywords (`do cmd`, `then cmd`, `else cmd`, `for x in ...`)
+    clean = clean.replace(/^(?:do|then|else)\s+/i, '').trim();
+    if (!clean || clean.startsWith('#') || /^(?:for\s+\w+\s+in\b|do$|done$|then$|fi$|else$)/i.test(clean)) continue;
+    if (/^\$env:[A-Za-z_]/i.test(clean)) {
+      sawPsEnv = true;
+      continue;
+    }
+    const assignMatch = PS_VAR_ASSIGN_RE.exec(clean);
+    if (assignMatch) {
+      sawPsVar = true;
+      const rhs = stripLeadingEnv(assignMatch[1]).replace(/^rtk(?:\.exe)?\s+(?:bypass\s+)?/i, '').trim();
+      if (!rhs || /^["'@$[\d({+-]/.test(rhs)) continue;
+      clean = rhs;
+    }
+    clean = clean.replace(/^&\s+/, '').trim();
+    if (!clean || SETUP_SEG_RE.test(clean)) continue;
+    if (clean.startsWith("@'") || clean.startsWith('@"') || clean === '@') {
+      sawHeredoc = true;
+      continue;
+    }
+    if (clean.startsWith('$')) {
+      sawPsVar = true;
+      continue;
+    }
+
     const parts = clean.split(/\s+/);
-    let base = path.basename(parts[0]).replace(/^['"(]+|['")]+$/g, '').replace(/\.(?:exe|cmd|bat)$/i, '').toLowerCase();
+    // Handle `& "C:\Program Files\nodejs\node.exe" ...` where path contains spaces
+    let firstTok = parts[0];
+    if ((firstTok.startsWith('"') && !firstTok.endsWith('"')) || (firstTok.startsWith("'") && !firstTok.endsWith("'"))) {
+      const q = firstTok[0];
+      const qMatch = clean.match(q === '"' ? /^"([^"]+)"/ : /^'([^']+)'/);
+      if (qMatch) firstTok = qMatch[1];
+    }
+    let base = cleanExecutableToken(firstTok);
     if (!base || /^[0-9a-f]{8}-[0-9a-f-]{8,}$/i.test(base)) continue;
+    if (base.startsWith('$env:')) {
+      sawPsEnv = true;
+      continue;
+    }
+    if (base.startsWith('$')) {
+      sawPsVar = true;
+      continue;
+    }
+    if (base === '@' || base === "@'" || base === '@"') {
+      sawHeredoc = true;
+      continue;
+    }
+    if (isBogusVerbToken(base)) continue;
     if (base === 'su') {
       const cIdx = parts.indexOf('-c');
       if (cIdx >= 0 && parts[cIdx + 1]) {
         const inner = parts[cIdx + 1].replace(/^['"]+|['"]+$/g, '');
-        const innerVerb = path.basename(inner.split(/\s+/)[0] || '').replace(/^['"(]+|['")]+$/g, '').toLowerCase();
-        if (innerVerb && !innerVerb.startsWith('-')) base = `su ${innerVerb}`;
+        const innerVerb = cleanExecutableToken(inner.split(/\s+/)[0] || '');
+        if (innerVerb && !isBogusVerbToken(innerVerb) && !innerVerb.startsWith('$')) base = `su ${innerVerb}`;
       }
     } else if (SUBCMD_BINS.has(base)) {
       let j = 1;
@@ -162,7 +260,10 @@ export function describeCommandBucket(rawCmd, tool = 'shell') {
           j++;
           continue;
         }
-        base = `${base} ${tok.toLowerCase()}`;
+        const sub = tok.replace(/^['"]+|['"]+$/g, '').toLowerCase();
+        if (sub && !sub.startsWith('$') && !/[\\/]/.test(sub) && !isBogusVerbToken(sub)) {
+          base = `${base} ${sub}`;
+        }
         break;
       }
     }
@@ -170,10 +271,16 @@ export function describeCommandBucket(rawCmd, tool = 'shell') {
     if (verbs.length >= 2) break;
   }
   if (verbs.length) return verbs.join(' + ');
+  if (sawPsEnv) return '(ps-env)';
+  if (sawPsVar) return '(ps-var)';
+  if (sawHeredoc) return '(heredoc)';
 
-  const first = stripLeadingEnv(segs[0] || s).split(/\s+/)[0] || '';
-  const fallback = path.basename(first).replace(/^['"(]+|['")]+$/g, '').toLowerCase();
-  return fallback && !/^[0-9a-f]{8}-/i.test(fallback) ? fallback : '(script)';
+  const first = stripLeadingEnv(segs[0] || s).replace(/^&\s+/, '').split(/\s+/)[0] || '';
+  const fallback = cleanExecutableToken(first);
+  if (fallback.startsWith('$env:')) return '(ps-env)';
+  if (fallback.startsWith('$')) return '(ps-var)';
+  if (fallback === '@') return '(heredoc)';
+  return fallback && !isBogusVerbToken(fallback) && !/^[0-9a-f]{8}-/i.test(fallback) ? fallback : '(script)';
 }
 
 export function readLowSavingsCandidates(limit = 6, env = process.env) {
@@ -243,7 +350,9 @@ function storeStat(
     const compressed = sav > 0 ? 1 : 0;
     const rtkFlag = usedRtk ? 1 : 0;
     const ruleList = Array.isArray(rules) ? rules.filter((r) => typeof r === 'string') : [];
-    const cmdStr = String(cmd || '').replace(/\s+/g, ' ').slice(0, 90);
+    // Preserve newlines (so multi-line prologues like `umask 077\n...` or `SRC="..."\n...`
+    // remain separable segments for `describeCommandBucket`) and keep up to 320 chars.
+    const cmdStr = String(cmd || '').replace(/\r\n/g, '\n').replace(/[ \t]+/g, ' ').trim().slice(0, 320);
     const exact = tokenMetrics?.tokenStatus === 'exact' && tokenMetrics?.tokenizer === 'cl100k_base';
     const tokRow = exact ? 1 : 0;
     const rawTok = exact ? Number(tokenMetrics.rawTokens || 0) : 0;

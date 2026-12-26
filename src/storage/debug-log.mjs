@@ -8,9 +8,18 @@
  * - Output structure is summarized strictly as numeric/boolean `shape` metrics.
  */
 
+import fs from 'node:fs';
 import { resolveRuntimePaths } from '../config/paths.mjs';
 import { runTx, withStateDb } from './db.mjs';
 import { describeCommandBucket } from './stats-store.mjs';
+
+const OUTFOLD_VERSION = (() => {
+  try {
+    return String(JSON.parse(fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version || '');
+  } catch {
+    return '';
+  }
+})();
 
 const DEFAULT_MAX_KB = 512;
 const SHAPE_SAMPLE_CHARS = 262_144;
@@ -65,6 +74,7 @@ export function recordDebugEvent(event, cfg, env = process.env) {
     const ts = Date.now();
     const entry = {
       ts,
+      ...(OUTFOLD_VERSION ? { v: OUTFOLD_VERSION } : {}),
       host: String(event?.host || 'cli'),
       phase: String(event?.phase || 'exec'),
       tool: String(event?.tool || 'shell'),
@@ -72,6 +82,7 @@ export function recordDebugEvent(event, cfg, env = process.env) {
       bucket: describeCommandBucket(event?.cmd || '', event?.tool || 'shell'),
       action: String(event?.action || 'unknown'),
       reason: String(event?.reason || ''),
+      ...(event?.detail ? { detail: String(event.detail).slice(0, 48) } : {}),
       ...(event?.usedRtk ? { usedRtk: true } : {}),
       ...(Number.isFinite(event?.rawChars) ? { rawChars: Number(event.rawChars) } : {}),
       ...(Number.isFinite(event?.outChars) ? { outChars: Number(event.outChars) } : {}),

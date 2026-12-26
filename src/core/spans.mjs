@@ -25,17 +25,27 @@ function hasMultilineTemplate(text) {
   return false;
 }
 
-export function hasSensitiveLayout(text, cmd) {
+export function explainSensitiveLayout(text, cmd) {
   // Most logs have none of the delimiters that introduce a literal.
   if (text.includes('\n') && /["'`~<>|]/.test(text)) {
-    if (FENCED_RE.test(text) || HEREDOC_RE.test(text) || YAML_BLOCK_RE.test(text) || YAML_ROOT_RE.test(text)) return true;
-    if (hasMultilineTemplate(text) || MULTILINE_STRING_RE.test(text)) return true;
+    if (FENCED_RE.test(text)) return 'fenced-code';
+    if (HEREDOC_RE.test(text)) return 'heredoc';
+    if (YAML_BLOCK_RE.test(text) || YAML_ROOT_RE.test(text)) return 'yaml-block';
+    if (hasMultilineTemplate(text)) return 'multiline-template';
+    if (MULTILINE_STRING_RE.test(text)) return 'multiline-string';
   }
 
   // Mere indentation isn't column padding. Keep ordinary budget handling for
   // long sources without any whitespace at risk (e.g. minified bundles).
-  return (SOURCE_RE.test(text) || SOURCE_CMD_RE.test(cmd || '')) &&
-    /\r|[ \t]$|\n\n\n|\S {2}(?: |\t)/m.test(text);
+  if ((SOURCE_RE.test(text) || SOURCE_CMD_RE.test(cmd || '')) &&
+    /\r|[ \t]$|\n\n\n|\S {2}(?: |\t)/m.test(text)) {
+    return 'source-layout';
+  }
+  return null;
+}
+
+export function hasSensitiveLayout(text, cmd) {
+  return Boolean(explainSensitiveLayout(text, cmd));
 }
 
 export function collapseUnquotedPadding(line) {

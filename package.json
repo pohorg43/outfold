@@ -1,6 +1,6 @@
 {
   "name": "outfold",
-  "version": "1.10.0",
+  "version": "1.10.1",
   "description": "Deterministic, zero-build tool-output compressor for AI coding agents (Antigravity, OpenCode, Pi, Claude Code, DeepSeek Harness, Codex, and universal CLI).",
   "type": "module",
   "main": "./src/core/engine.mjs",
