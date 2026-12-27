@@ -28,11 +28,83 @@ export function stripLeadingEnv(cmd) {
   return cur;
 }
 
+function parseHeredocOp(text, i) {
+  if (text[i + 2] === '<') return { opaque: true }; // bash here-string <<<
+  let pos = i + 2;
+  const stripTabs = text[pos] === '-';
+  if (stripTabs) pos++;
+  while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t')) pos++;
+  let delim = '';
+  let quoted = false;
+  let q = '';
+  while (pos < text.length) {
+    const ch = text[pos];
+    if (q) {
+      if (ch === q) {
+        q = '';
+        pos++;
+        continue;
+      }
+      if (q === '"' && ch === '\\' && pos + 1 < text.length) {
+        delim += text[++pos];
+        pos++;
+        continue;
+      }
+      delim += ch;
+      pos++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quoted = true;
+      q = ch;
+      pos++;
+      continue;
+    }
+    if (ch === '\\' && pos + 1 < text.length) {
+      quoted = true;
+      delim += text[++pos];
+      pos++;
+      continue;
+    }
+    if (/[\s;|&()<>#\r\n]/.test(ch)) break;
+    delim += ch;
+    pos++;
+  }
+  if (!delim || q || /[$`]/.test(delim)) return { opaque: true };
+  return { opaque: false, delim, stripTabs, quoted, end: pos };
+}
+
+function skipHeredocBodies(text, nlIdx, pending) {
+  let cursor = nlIdx + 1;
+  const bodies = [];
+  for (const op of pending) {
+    const bodyStart = cursor;
+    let found = false;
+    while (cursor <= text.length) {
+      const nextNl = text.indexOf('\n', cursor);
+      const lineEnd = nextNl === -1 ? text.length : nextNl;
+      let line = text.slice(cursor, lineEnd).replace(/\r$/, '');
+      if (op.stripTabs) line = line.replace(/^\t+/, '');
+      if (line === op.delim) {
+        bodies.push({ start: bodyStart, end: cursor, quoted: op.quoted });
+        cursor = nextNl === -1 ? text.length : nextNl + 1;
+        found = true;
+        break;
+      }
+      if (nextNl === -1) break;
+      cursor = nextNl + 1;
+    }
+    if (!found) return { closed: false };
+  }
+  return { closed: true, nextIndex: cursor - 1, bodies };
+}
+
 export function splitTopLevelSegments(cmd) {
   const segs = [];
   let cur = '';
   let quote = '';
   let paren = 0;
+  let pendingHeredocs = [];
   for (let i = 0; i < cmd.length; i++) {
     const ch = cmd[i];
     if (quote) {
@@ -60,6 +132,15 @@ export function splitTopLevelSegments(cmd) {
       cur += ch;
       continue;
     }
+    if (ch === '<' && cmd[i + 1] === '<') {
+      const op = parseHeredocOp(cmd, i);
+      if (!op.opaque) {
+        pendingHeredocs.push(op);
+        cur += cmd.slice(i, op.end);
+        i = op.end - 1;
+        continue;
+      }
+    }
     if (ch === '(') paren++;
     else if (ch === ')' && paren > 0) paren--;
     if (paren === 0) {
@@ -73,6 +154,12 @@ export function splitTopLevelSegments(cmd) {
       if (ch === ';' || ch === '|' || ch === '\n') {
         if (cur.trim()) segs.push(cur.trim());
         cur = '';
+        if (ch === '\n' && pendingHeredocs.length > 0) {
+          const res = skipHeredocBodies(cmd, i, pendingHeredocs);
+          if (!res.closed) break;
+          i = res.nextIndex;
+          pendingHeredocs = [];
+        }
         continue;
       }
     }
@@ -182,8 +269,8 @@ function addCommand(state, argv, nested = false) {
 // Inspect command positions only; these words are never used to execute or
 // rewrite the input. RTK and stats still use the raw top-level splitter above.
 function inspectShell(text, parent) {
-  const state = parent || { commands: [], redirect: false, background: false, heredoc: false };
-  let argv = [], word = null, quote = '', target = false;
+  const state = parent || { commands: [], redirect: false, background: false, heredoc: false, hasHeredoc: false };
+  let argv = [], word = null, quote = '', target = false, pendingHeredocs = [];
   function endWord() {
     if (word === null) return;
     if (target) {
@@ -215,8 +302,24 @@ function inspectShell(text, parent) {
     if (ch === '#' && word === null) {
       while (i < text.length && text[i] !== '\n') i++;
       endCommand();
-    } else if ((ch === '<' && next === '<') || (ch === '@' && /^@['"][ \t]*\r?\n/.test(text.slice(i)))) {
-      // No attempt to parse a heredoc delimiter, body, or PowerShell here-string.
+      if (i < text.length && pendingHeredocs.length > 0) {
+        const res = skipHeredocBodies(text, i, pendingHeredocs);
+        if (!res.closed) { state.heredoc = true; break; }
+        i = res.nextIndex;
+        pendingHeredocs = [];
+      }
+    } else if (ch === '<' && next === '<') {
+      endWord();
+      const op = parseHeredocOp(text, i);
+      if (op.opaque) {
+        state.heredoc = true;
+        break;
+      }
+      state.hasHeredoc = true;
+      pendingHeredocs.push(op);
+      i = op.end - 1;
+    } else if (ch === '@' && /^@['"][ \t]*\r?\n/.test(text.slice(i))) {
+      // No attempt to parse a PowerShell here-string.
       state.heredoc = true;
       break;
     } else if (ch === '"' && /^\/c$/i.test(argv.at(-1)) && program(argv[0]) === 'cmd' &&
@@ -243,6 +346,12 @@ function inspectShell(text, parent) {
       if ((ch === '|' && (next === '|' || next === '&')) || (ch === '&' && next === '&')) i++;
       else if (ch === '&' && argv.length) state.background = true; // leading & is a PS call operator
       endCommand();
+      if (ch === '\n' && pendingHeredocs.length > 0) {
+        const res = skipHeredocBodies(text, i, pendingHeredocs);
+        if (!res.closed) { state.heredoc = true; break; }
+        i = res.nextIndex;
+        pendingHeredocs = [];
+      }
     } else if (/\s/.test(ch)) {
       endWord();
     } else {
@@ -250,7 +359,111 @@ function inspectShell(text, parent) {
     }
   }
   endCommand();
+  if (pendingHeredocs.length > 0) state.heredoc = true;
   return state;
+}
+
+const DIALECT_EXPANSION_RE = /\$\{[!^]|\$[({]?(?:BASH|ZSH)\w*/g;
+
+export function hasHeredoc(cmd) {
+  const st = inspectShell(String(cmd || ''));
+  return Boolean(st.hasHeredoc || st.heredoc);
+}
+
+/**
+ * Strips single/double-quoted data payloads, comments, and closed POSIX heredoc
+ * bodies while preserving unquoted shell syntax and bash/zsh expansions (`$'...'`,
+ * `$"..."`, `"${!arr[@]}"`, `"$BASH_VERSION"`).
+ */
+export function stripShellLiterals(cmd) {
+  const text = String(cmd || '');
+  let out = '';
+  let pendingHeredocs = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "'" ) {
+      let j = i + 1;
+      while (j < text.length && text[j] !== "'") j++;
+      if (j < text.length) {
+        out += "''";
+        i = j;
+      } else {
+        out += text.slice(i);
+        break;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      let j = i + 1;
+      let inner = '';
+      while (j < text.length) {
+        if (text[j] === '\\' && j + 1 < text.length) {
+          j += 2;
+          continue;
+        }
+        if (text[j] === '"') break;
+        inner += text[j++];
+      }
+      if (j < text.length) {
+        const hits = inner.match(DIALECT_EXPANSION_RE);
+        out += hits ? `"${hits.join(' ')}"` : '""';
+        i = j;
+      } else {
+        out += text.slice(i);
+        break;
+      }
+      continue;
+    }
+    if (ch === '#' && (i === 0 || /[\s;|&()\n]/.test(text[i - 1]))) {
+      while (i < text.length && text[i] !== '\n') i++;
+      if (i < text.length) {
+        out += '\n';
+        if (pendingHeredocs.length > 0) {
+          const res = skipHeredocBodies(text, i, pendingHeredocs);
+          if (!res.closed) { out += text.slice(i + 1); break; }
+          for (const b of res.bodies) {
+            if (!b.quoted) {
+              const hits = text.slice(b.start, b.end).match(DIALECT_EXPANSION_RE);
+              if (hits) out += hits.join(' ') + '\n';
+            }
+          }
+          i = res.nextIndex;
+          pendingHeredocs = [];
+        }
+      }
+      continue;
+    }
+    if (ch === '\\' && i + 1 < text.length) {
+      out += text.slice(i, i + 2);
+      i++;
+      continue;
+    }
+    if (ch === '<' && text[i + 1] === '<') {
+      const op = parseHeredocOp(text, i);
+      if (op.opaque) {
+        out += text.slice(i);
+        break;
+      }
+      pendingHeredocs.push(op);
+      out += text.slice(i, op.end);
+      i = op.end - 1;
+      continue;
+    }
+    out += ch;
+    if (ch === '\n' && pendingHeredocs.length > 0) {
+      const res = skipHeredocBodies(text, i, pendingHeredocs);
+      if (!res.closed) { out += text.slice(i + 1); break; }
+      for (const b of res.bodies) {
+        if (!b.quoted) {
+          const hits = text.slice(b.start, b.end).match(DIALECT_EXPANSION_RE);
+          if (hits) out += hits.join(' ') + '\n';
+        }
+      }
+      i = res.nextIndex;
+      pendingHeredocs = [];
+    }
+  }
+  return out;
 }
 
 export function isAlreadyWrappedCommand(cmd) {

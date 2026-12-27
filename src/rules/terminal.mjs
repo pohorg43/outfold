@@ -62,7 +62,8 @@ export function foldLongLine(line, headLength, tailLength) {
 
 // Only discard earlier frames of one monotonically advancing percentage.
 // A different task, a reset or an unrecognised frame may carry diagnostics.
-const PROGRESS_FRAME_RE = /^[ \t]*(?:(progress|downloading|uploading|(?:remote: )?(?:counting|compressing|receiving|writing) objects|(?:remote: )?resolving deltas):?[ \t]+)?(\d{1,2}|100)%(?:[ \t]+\((\d+)\/(\d+)\))?(,.*|[ \t]*)$/i;
+const PROGRESS_FRAME_RE = /^[ \t]*(?:(progress|downloading|uploading|updating files|checking out files|filtering content|(?:remote: )?(?:counting|compressing|receiving|writing|enumerating) objects|(?:remote: )?(?:resolving deltas|finding sources)):?[ \t]+)?(\d{1,2}|100)%(?:[ \t]+\((\d+)\/(\d+)\))?(,.*|[ \t]*)$/i;
+const GIT_REBASE_FRAME_RE = /^[ \t]*Rebasing \((\d+)\/(\d+)\)[ \t]*$/;
 
 const CSI_ERASE_LINE_RE = /\x1b\[[012]?K/;
 
@@ -128,18 +129,44 @@ export function foldCarriageReturns(text) {
   return normalized.split('\n').map((line) => {
     if (!line.includes('\r')) return line;
     const frames = line.replace(/^\r|\r$/g, '').split('\r');
-    if (frames.length < 2) return line;
+    if (frames.length === 1) {
+      return (PROGRESS_FRAME_RE.test(frames[0]) || GIT_REBASE_FRAME_RE.test(frames[0])) ? frames[0] : line;
+    }
     let prev;
+    let ok = true;
     for (let i = 0; i < frames.length; i++) {
       const frame = PROGRESS_FRAME_RE.exec(frames[i]);
-      if (!frame) return line;
+      if (!frame) { ok = false; break; }
       // Git may append throughput or a completion message. Keep it, but never
       // discard a suffix or interpret an incomplete transfer as a final count.
-      if (frame[5].startsWith(',') && (i !== frames.length - 1 || frame[2] !== '100' || !frame[4] || frame[3] !== frame[4])) return line;
-      if (prev && (frame[1] !== prev[1] || +frame[2] < +prev[2] || +frame[3] < +prev[3] || frame[4] !== prev[4])) return line;
+      if (frame[5].startsWith(',') && (i !== frames.length - 1 || frame[2] !== '100' || !frame[4] || frame[3] !== frame[4])) { ok = false; break; }
+      if (prev && (frame[1] !== prev[1] || +frame[2] < +prev[2] || +frame[3] < +prev[3] || frame[4] !== prev[4])) { ok = false; break; }
       prev = frame;
     }
-    return frames[frames.length - 1];
+    if (ok) return frames[frames.length - 1];
+
+    // Fallback for git rebase redraws: `Rebasing (1/2)\rRebasing (2/2)\rAuto-merging ...`
+    let prevK = 0;
+    let prevTotal = 0;
+    for (let i = 0; i < frames.length - 1; i++) {
+      const m = GIT_REBASE_FRAME_RE.exec(frames[i]);
+      if (!m) return line;
+      const k = +m[1];
+      const total = +m[2];
+      if (total < 1 || k < 1 || k > total) return line;
+      if (prevTotal && (total !== prevTotal || k < prevK)) return line;
+      prevK = k;
+      prevTotal = total;
+    }
+    const last = frames[frames.length - 1];
+    const lastM = GIT_REBASE_FRAME_RE.exec(last);
+    if (lastM) {
+      const k = +lastM[1];
+      const total = +lastM[2];
+      if (total !== prevTotal || k < prevK || k > total) return line;
+      return last;
+    }
+    return last.trim() ? last : line;
   }).join('\n');
 }
 

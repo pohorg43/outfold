@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import { envValue, IS_WIN } from '../config/paths.mjs';
 import { findExecutable } from '../adapters/runtime.mjs';
+import { hasHeredoc, stripShellLiterals } from '../policy/shell-policy.mjs';
 
 function buildPowerShellArgs(cmd) {
   const script = [
@@ -72,12 +73,14 @@ export function explainWrapShellFailure(cmd, { outerShell, windowsShell = 'auto'
     }
     const dialectSyntax = /\[\[|\(\(|[<>]\(|\$['"]|\$\{[!^]|\$[({]?(?:BASH|ZSH)\w*|\|&|&>|\*\*\/|\{[^{}\s]*,[^{}\s]*\}|\b\w+\+?=\(|\bpipefail\b/;
     const dialectBuiltin = /(?:^|[;\n])\s*(?:source|function|shopt|setopt|autoload|fish_\w+|and|or|set\s+-\w*[gx])\b/;
-    if (dialectSyntax.test(cmd)) return 'posix-dialect-syntax';
-    if (dialectBuiltin.test(cmd)) return 'posix-dialect-builtin';
+    const stripped = stripShellLiterals(cmd);
+    if (dialectSyntax.test(stripped)) return 'posix-dialect-syntax';
+    if (dialectBuiltin.test(stripped)) return 'posix-dialect-builtin';
     return null;
   }
   if (outerShell && !['bash', 'powershell', 'cmd'].includes(outerShell)) return 'unsupported-outer-shell';
   const dialect = windowsShell === 'auto' ? outerShell : windowsShell;
+  if (hasHeredoc(cmd) && dialect !== 'bash') return 'unknown-win-heredoc';
   if (!dialect) {
     if (PS_SYNTAX.test(cmd)) return 'unknown-win-ps-syntax';
     if (CMD_SYNTAX.test(cmd)) return 'unknown-win-cmd-syntax';

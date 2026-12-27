@@ -10,6 +10,7 @@ import { loadConfig } from '../src/config/loader.mjs';
 import { createEngine } from '../src/core/engine.mjs';
 import { canWrapShell, commandSpec, explainWrapShellFailure } from '../src/core/shells.mjs';
 import { countTokensMetrics } from '../src/metrics/tokenizer.mjs';
+import { detectAlreadyFiltered, explainAlreadyFiltered } from '../src/policy/foreign-filters.mjs';
 import { stripLeadingEnv } from '../src/policy/shell-policy.mjs';
 import { recordDebugEvent } from '../src/storage/debug-log.mjs';
 import { describeCommandBucket, recordStat, sanitizeBucketLabel } from '../src/storage/stats-store.mjs';
@@ -391,5 +392,59 @@ test('v1.11.0 compression & privacy fixes: search layout bypass, oversized prote
   assert.equal(cleanedBucket.includes('('), false, `leaked call args: ${cleanedBucket}`);
   const descBucket = describeCommandBucket('Get-Content a.txt; [System.IO.File]::WriteAllText($tmp, $body)');
   assert.equal(descBucket.includes('$'), false, `leaked PowerShell var in describeCommandBucket: ${descBucket}`);
+});
+
+test('v1.11.1 fixes: heredoc bucket, rtk recall body compression, and git progress/rebase CR folding', () => {
+  // 1. Closed heredoc body lines never pollute command buckets
+  assert.equal(describeCommandBucket("python3 - <<'PY'\nimport os\nop_odm = 1\nPY"), 'python3');
+
+  // 2. Trailing `[full output: rtk recall <id>]` footer compresses body in smart mode & keeps footer verbatim
+  const cfg = loadConfig({ env: {} });
+  cfg.privacy = { secrets: true, credentialFiles: false, promptInjection: false };
+  const engine = createEngine(cfg);
+  const rtkFooter = '[full output: rtk recall 7c7e9ff04eca5569]';
+  const ghp = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz12';
+  const rtkOut = `Line 1        padded\nLine 2        padded\nTOKEN=${ghp}\n${rtkFooter}\n`;
+  assert.equal(explainAlreadyFiltered(rtkOut), 'rtk-recall');
+  assert.equal(detectAlreadyFiltered(rtkOut), 'foreign-spill');
+  const rSmart = engine.process(rtkOut, { cmd: 'gradlew test', tool: 'shell' });
+  assert.equal(rSmart.changed, true);
+  assert.equal(rSmart.rawPath, '');
+  assert.ok(rSmart.rules.includes('col-padding'));
+  assert.ok(rSmart.rules.includes('secret-redact'));
+  assert.equal(rSmart.text.includes(ghp), false);
+  assert.ok(rSmart.text.includes(rtkFooter));
+  const rReplay = engine.process(rSmart.text, { cmd: 'gradlew test', tool: 'shell' });
+  assert.equal(rReplay.changed, false);
+  const rLoss = engine.process(rtkOut, { mode: 'lossless', cmd: 'gradlew test', tool: 'shell' });
+  assert.equal(rLoss.rules.includes('col-padding'), false);
+  assert.ok(rLoss.text.includes('Line 1        padded'));
+
+  // 3. Git Updating files & Rebasing CR frames fold cleanly and preserve downstream compression
+  const upd = 'Updating files:  16% (1/6)\rUpdating files: 100% (6/6)\rUpdating files: 100% (6/6), done.\n';
+  const rUpd = engine.process(upd, { cmd: 'git clone repo', tool: 'shell' });
+  assert.equal(rUpd.changed, true);
+  assert.deepEqual(rUpd.rules, ['cr-progress']);
+  assert.equal(rUpd.text, 'Updating files: 100% (6/6), done.\n');
+
+  const reb = 'Rebasing (1/1)\rAuto-merging app/Main.kt\n' +
+    Array.from({ length: 6 }, (_, i) => `pkg/core/src/main/java/app/File${i}.kt`).join('\n') + '\n';
+  const rReb = engine.process(reb, { cmd: 'git rebase origin/main', tool: 'shell' });
+  assert.equal(rReb.changed, true);
+  assert.ok(rReb.rules.includes('cr-progress'));
+  assert.ok(rReb.text.startsWith('Auto-merging app/Main.kt\n'));
+
+  const reb2 = 'Rebasing (1/2)\rRebasing (2/2)\rSuccessfully rebased and updated refs/heads/main.\n';
+  const rReb2 = engine.process(reb2, { cmd: 'git rebase', tool: 'shell' });
+  assert.equal(rReb2.text, 'Successfully rebased and updated refs/heads/main.\n');
+
+  for (const bad of [
+    'Rebasing (1/2)\rERROR: conflict\rRebasing (2/2)\n',
+    'Rebasing (2/3)\rRebasing (1/3)\rAuto-merging a.kt\n'
+  ]) {
+    const rBad = engine.process(bad, { cmd: 'git rebase', tool: 'shell' });
+    assert.equal(rBad.changed, false, bad);
+    assert.equal(rBad.text, bad);
+  }
 });
 

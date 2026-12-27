@@ -5,6 +5,7 @@ import { buildWrappedCommand, formatWrappedInvocation } from '../src/core/runner
 import { normalizeConfig } from '../src/config/schema.mjs';
 import { detectAlreadyFiltered, isAlreadyWrappedCommand } from '../src/policy/foreign-filters.mjs';
 import { classifyShellCommand, hasTopLevelFileRedirect, isStreamingCommand } from '../src/policy/shell-policy.mjs';
+import { shouldDelegateToRtk } from '../src/integrations/rtk.mjs';
 
 const footer = '... [Full output saved: /demo/output.txt (9.2 KB); inspect with read_file(StartLine, EndLine) or batch_search]';
 const padded = Array.from({ length: 5 }, (_, i) => `Line ${i}        output`).join('\n');
@@ -173,13 +174,28 @@ test('redirect checks cross LF and CRLF but respect quotes, escapes, comments an
 });
 
 test('opaque heredocs cannot supply a wrapper, redirect, or RTK candidate to policy', () => {
+  // Closed POSIX heredocs are safe to wrap in sh/bash, while bodies stay opaque to policy and RTK.
   for (const cmd of [
     `cat <<'EOF'\n${job}\nnode x > file\ntail -f log\nEOF`,
-    `git status && cat <<-END\r\n\t${job}\r\n\tEND`, `cat <<END\n${job}`,
+    `git status && cat <<-END\r\n\t${job}\r\n\tEND`
+  ]) {
+    assert.equal(isAlreadyWrappedCommand(cmd), false, cmd);
+    assert.equal(hasTopLevelFileRedirect(cmd), false, cmd);
+    assert.equal(shouldDelegateToRtk(cmd), false, cmd);
+    expectReason(cmd, 'eligible');
+  }
+  // Unclosed heredocs, bash here-strings (<<<), and PowerShell here-strings remain passthrough.
+  for (const cmd of [
+    `cat <<END\n${job}`,
+    'grep foo <<< "bar"',
     `$message = @"\n${job}\nnode > out\n"@`
   ]) {
     assert.equal(isAlreadyWrappedCommand(cmd), false, cmd);
     assert.equal(hasTopLevelFileRedirect(cmd), false, cmd);
     expectReason(cmd, 'heredoc');
   }
+  // Redirects on the heredoc header line and streaming commands after the closing delimiter are still caught.
+  expectReason("cat > out.java <<'JAVA'\nclass A {}\nJAVA", 'file-redirect');
+  expectReason("cat <<'JAVA' > out.java\nclass A {}\nJAVA", 'file-redirect');
+  expectReason("python3 - <<'PY'\nprint(1)\nPY\ntail -f app.log", 'interactive-or-streaming');
 });

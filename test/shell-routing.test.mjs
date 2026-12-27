@@ -59,6 +59,29 @@ test('an unknown host shell never translates dialect-specific expressions', () =
   }
   for (const isWin of [false, true]) assert.equal(canWrapShell('git status --short', { isWin }), true);
   assert.equal(buildWrappedCommand('[[ -d src ]] && git status', { config: { mode: 'smart' } }).rewritten, null);
+
+  // Quoted strings and closed heredoc bodies must not trigger false posix-dialect-syntax rejections.
+  for (const cmd of [
+    `python3 -c 'import glob; print(glob.glob("**/*.h"))'`,
+    `sed -i 's/a/((b))/g' file.java`,
+    `git commit -m "track vendor.audio.{fluence,dynamic_ecns}.enable"`,
+    `python3 - <<'PY'\nimport glob\nglob.glob('**/*.h')\nx = ((1, 2))\nsource = 1\nPY`
+  ]) {
+    assert.equal(canWrapShell(cmd, { isWin: false }), true, cmd);
+  }
+  // Real bash/zsh syntax and expansions remain rejected.
+  for (const cmd of [
+    'comm -12 <(git diff --name-only | sort) <(ls | sort)',
+    'echo "${!arr[@]}"',
+    'echo "$BASH_VERSION"',
+    "echo $'a\\nb'"
+  ]) {
+    assert.equal(canWrapShell(cmd, { isWin: false }), false, cmd);
+  }
+  // Windows rejects POSIX heredocs under PowerShell/cmd.
+  const heredocCmd = "python3 - <<'PY'\nprint(1)\nPY";
+  assert.equal(canWrapShell(heredocCmd, { ...win, outerShell: 'powershell' }), false);
+  assert.equal(canWrapShell(heredocCmd, { ...win, outerShell: 'cmd' }), false);
 });
 
 const paths = {

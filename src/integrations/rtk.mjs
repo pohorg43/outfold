@@ -8,7 +8,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { envValue, IS_WIN, resolveHome } from '../config/paths.mjs';
-import { stripLeadingEnv, splitTopLevelSegments } from '../policy/shell-policy.mjs';
+import { hasHeredoc, stripLeadingEnv, splitTopLevelSegments } from '../policy/shell-policy.mjs';
 
 // Commands where RTK's domain-specific compression cleanly complements `outfold` in cascade.
 // Intentionally EXCLUDED (handled directly by `outfold` with zero signal loss):
@@ -154,7 +154,7 @@ export function guardFalseGreenRtkOutput(text, exitCode) {
 }
 
 export function shouldDelegateToRtk(cmd) {
-  if (!cmd) return false;
+  if (!cmd || hasHeredoc(cmd)) return false;
   if (hasTopLevelPipeToConsumer(cmd)) return false;
   const segs = splitTopLevelSegments(cmd);
   if (!segs.length) return false;

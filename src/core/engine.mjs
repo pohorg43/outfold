@@ -12,7 +12,7 @@ import { classifyContent, computeDiffLineMask, isBinaryBuffer } from './classify
 import { explainSensitiveLayout, isSourceReadCmd } from './spans.mjs';
 import { DIFF_PREVIEW_RE, enforcePostGuards, keepsJsonBlocks } from './guards.mjs';
 import { createRuleGate, CATEGORIES, OPT_IN_RULES, ALL_RULES, CATEGORY_IDS, RULE_TO_CATEGORY } from './registry.mjs';
-import { explainAlreadyFiltered, splitAgySpillFooter } from '../policy/foreign-filters.mjs';
+import { explainAlreadyFiltered, splitAgySpillFooter, splitRtkRecallFooter } from '../policy/foreign-filters.mjs';
 
 import { ANSI_RE, DIVIDER_RE, collapseTerminalRedraws, foldCarriageReturns, foldLongLine, trimTrailingHorizWs, collapsePaddingOutsideQuotes, collapseDotLeaders, foldLsLongListings, revealHiddenUnicode } from '../rules/terminal.mjs';
 import { redactSecrets, redactCredentialFileMatches, detectHiddenPromptInjection } from '../rules/privacy.mjs';
@@ -164,8 +164,8 @@ export function createEngine(config = {}, deps = {}) {
     if (!ctx.allowRefold) {
       const alreadyKind = explainAlreadyFiltered(rawText);
       if (alreadyKind) {
-        if (alreadyKind === 'agy-spill' && mode === 'smart' && !ctx._subChunk) {
-          const split = splitAgySpillFooter(text);
+        if ((alreadyKind === 'agy-spill' || alreadyKind === 'rtk-recall') && mode === 'smart' && !ctx._subChunk) {
+          const split = alreadyKind === 'agy-spill' ? splitAgySpillFooter(text) : splitRtkRecallFooter(text);
           if (split && split.body.length >= 32) {
             const sub = process(split.body, {
               ...ctx,
