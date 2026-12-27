@@ -9,13 +9,37 @@ import { classifyShellCommand, hasTopLevelFileRedirect, isStreamingCommand } fro
 const footer = '... [Full output saved: /demo/output.txt (9.2 KB); inspect with read_file(StartLine, EndLine) or batch_search]';
 const padded = Array.from({ length: 5 }, (_, i) => `Line ${i}        output`).join('\n');
 
-test('agy-fast spill bypasses the engine before col-padding or raw recall', () => {
+test('agy-fast spill compresses preview body in smart mode while keeping footer verbatim and never creating raw recall', () => {
   const engine = createEngine(normalizeConfig({}, 'agy'));
   const spill = `${padded}\n${footer}`;
+  const winFooter = footer.replace('/demo/output.txt', 'C:\\Demo [1]\\my output.txt');
+  const winSpill = `${padded}\r\n${winFooter}\r\n`;
   assert.deepEqual(engine.process(padded).rules, ['col-padding']);
+
+  // Trailing bracketed agy-fast footers: smart mode folds the preview body only, preserves footer & creates no raw cache.
+  for (const [text, expectedFooter] of [[spill, footer], [winSpill, winFooter]]) {
+    assert.equal(detectAlreadyFiltered(text), 'foreign-spill');
+    const smart = engine.process(text, { mode: 'smart', cmd: 'call_mcp_tool:fast_batch_search' });
+    assert.equal(smart.changed, true);
+    assert.deepEqual(smart.rules, ['col-padding']);
+    assert.equal(smart.rawPath, '');
+    assert.ok(smart.text.includes(expectedFooter));
+    // Replay is idempotent.
+    const replay = engine.process(smart.text, { mode: 'smart', cmd: 'call_mcp_tool:fast_batch_search' });
+    assert.equal(replay.changed, false);
+    assert.equal(replay.text, smart.text);
+
+    // Lossless mode stays verbatim.
+    const loss = engine.process(text, { mode: 'lossless', cmd: 'call_mcp_tool:fast_batch_search' });
+    assert.equal(loss.changed, false);
+    assert.equal(loss.text, text);
+    assert.deepEqual(loss.rules, []);
+    assert.equal(loss.rawPath, '');
+  }
+
+  // Non-bracketed / non-trailing spill markers bypass in both smart and lossless.
   for (const text of [
-    spill, spill.replace('... [Full', 'Full'),
-    `${padded}\r\n${footer.replace('/demo/output.txt', 'C:\\Demo [1]\\my output.txt')}\r\n`,
+    spill.replace('... [Full', 'Full'),
     `Full output saved: log.txt\n${padded}`
   ]) {
     assert.equal(detectAlreadyFiltered(text), 'foreign-spill');

@@ -101,12 +101,14 @@ async function checkAgyPost(t, invoke, tmp) {
     assert.deepEqual(post({ ...mcp, args: { ToolName: 'read_slices' } }), {});
     assert.deepEqual(post({ ...mcp, args: { toolName: 'apply_edits' } }), {});
   });
-  await t.test('a bracketed agy-fast spill footer protects the entire preview', () => {
+  await t.test('a bracketed agy-fast spill footer compresses its body once and preserves the footer verbatim', () => {
     const direct = { name: 'mcp_agy-fast_fast_run_checks', args: {} };
     const file = path.join(tmp, 'spill-1234567890123-run_checks-123456789abc.txt');
     const footer = `... [Full output saved: ${file} (9.0 KB); inspect with read_file(StartLine, EndLine) or batch_search]`;
     assert.deepEqual(post(direct), { overwriteResult: FOLDED });
-    assert.deepEqual(post(direct, RAW + footer), {});
+    const first = post(direct, RAW + footer);
+    assert.deepEqual(first, { overwriteResult: FOLDED + footer });
+    assert.deepEqual(post(direct, first.overwriteResult), {});
   });
 }
 

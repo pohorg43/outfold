@@ -30,5 +30,23 @@ export function explainAlreadyFiltered(text) {
   return null;
 }
 
+/**
+ * Splits a trailing `agy-fast` spill footer (`... [Full output saved: <path> ...]`)
+ * so `smart` mode can structurally compress the raw preview body above it while
+ * preserving the footer path byte-for-byte and never creating a duplicate raw-cache file.
+ */
+export function splitAgySpillFooter(text) {
+  if (!text || text.length < 64) return null;
+  const trailingNewline = text.endsWith('\r\n') ? '\r\n' : (text.endsWith('\n') ? '\n' : '');
+  const trimmedEnd = text.replace(/(?:\r?\n)+$/, '');
+  const lastNl = trimmedEnd.lastIndexOf('\n');
+  if (lastNl < 0) return null;
+  const footer = trimmedEnd.slice(lastNl + 1).replace(/\r$/, '');
+  if (!AGY_SPILL_RE.test(footer)) return null;
+  const body = trimmedEnd.slice(0, lastNl + 1);
+  if (!body.trim()) return null;
+  return { body, footer, trailingNewline };
+}
+
 // Keep the existing import path. Only shell policy knows command positions.
 export { isAlreadyWrappedCommand } from './shell-policy.mjs';

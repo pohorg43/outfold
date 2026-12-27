@@ -91,13 +91,29 @@ CREATE INDEX IF NOT EXISTS idx_debug_events_ts ON debug_events(ts);
 `;
 
 function isBusyError(err) {
+  const base = Number.isInteger(err?.errcode) ? (err.errcode & 0xff) : -1;
+  if (base === 5 || base === 6) return true;
   const msg = String(err?.message || '').toLowerCase();
-  return err?.errcode === 5 || err?.errcode === 6 || msg.includes('database is locked') || msg.includes('database is busy');
+  return msg.includes('database is locked') || msg.includes('database is busy') || msg.includes('schema is locked');
 }
 
 function sleepBusyJitter(attempt) {
-  const ms = Math.min(30, 2 + attempt * 2 + (process.pid % 5));
+  const ms = Math.min(35, 3 + attempt * 3 + (process.pid % 7));
   try { Atomics.wait(BUSY_WAIT, 0, 0, ms); } catch {}
+}
+
+function runBusyRetry(fn) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return fn();
+    } catch (err) {
+      if (attempt < BUSY_RETRIES && isBusyError(err)) {
+        sleepBusyJitter(attempt);
+        continue;
+      }
+      throw err;
+    }
+  }
 }
 
 export function runTx(db, fn) {
@@ -136,7 +152,7 @@ function readJsonQuiet(file) {
 }
 
 function migrateLegacyFiles(db, paths) {
-  const done = db.prepare("SELECT value FROM meta WHERE key = 'migrated_legacy'").get();
+  const done = runBusyRetry(() => db.prepare("SELECT value FROM meta WHERE key = 'migrated_legacy'").get());
   if (done?.value === '1') return;
 
   runTx(db, () => {
@@ -339,12 +355,30 @@ export function withStateDb(env, fn, { create = true, fallback = null } = {}) {
   const existed = fs.existsSync(paths.stateDbFile);
   const db = new DatabaseSync(paths.stateDbFile, { timeout: DB_TIMEOUT_MS });
   try {
-    db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;');
-    db.exec(SCHEMA_SQL);
-    if (!existed) {
-      try { fs.chmodSync(paths.stateDbFile, 0o600); } catch {}
+    runBusyRetry(() => db.exec('PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;'));
+    const ready = existed && runBusyRetry(() => {
+      try {
+        const rows = db.prepare("SELECT key, value FROM meta WHERE key IN ('schema_version', 'migrated_legacy')").all();
+        let hasSchema = false;
+        let hasMigrated = false;
+        for (const r of rows) {
+          if (r.key === 'schema_version' && r.value === '1') hasSchema = true;
+          if (r.key === 'migrated_legacy' && r.value === '1') hasMigrated = true;
+        }
+        return hasSchema && hasMigrated;
+      } catch (err) {
+        if (isBusyError(err)) throw err;
+        return false;
+      }
+    });
+    if (!ready) {
+      runBusyRetry(() => db.exec('PRAGMA journal_mode = WAL;'));
+      runBusyRetry(() => db.exec(SCHEMA_SQL));
+      if (!existed) {
+        try { fs.chmodSync(paths.stateDbFile, 0o600); } catch {}
+      }
+      migrateLegacyFiles(db, paths);
     }
-    migrateLegacyFiles(db, paths);
     return fn(db, paths);
   } finally {
     try { db.close(); } catch {}

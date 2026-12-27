@@ -1,7 +1,7 @@
 {
   "name": "outfold",
-  "version": "1.10.1",
-  "description": "Deterministic, zero-build tool-output compressor for AI coding agents (Antigravity, OpenCode, Pi, Claude Code, DeepSeek Harness, Codex, and universal CLI).",
+  "version": "1.11.0",
+  "description": "Deterministic, zero-build tool-output compressor for AI coding agents (Antigravity, OpenCode, Pi, Claude Code, DeepSeek Harness, Codex, Hermes Agent, and universal CLI).",
   "type": "module",
   "main": "./src/core/engine.mjs",
   "exports": {
@@ -57,6 +57,8 @@
     "dsh",
     "codex",
     "openai-codex",
+    "hermes",
+    "hermes-agent",
     "pi"
   ],
   "license": "MIT"

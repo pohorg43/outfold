@@ -9,10 +9,10 @@
  */
 
 import { classifyContent, computeDiffLineMask, isBinaryBuffer } from './classify.mjs';
-import { explainSensitiveLayout } from './spans.mjs';
+import { explainSensitiveLayout, isSourceReadCmd } from './spans.mjs';
 import { DIFF_PREVIEW_RE, enforcePostGuards, keepsJsonBlocks } from './guards.mjs';
 import { createRuleGate, CATEGORIES, OPT_IN_RULES, ALL_RULES, CATEGORY_IDS, RULE_TO_CATEGORY } from './registry.mjs';
-import { explainAlreadyFiltered } from '../policy/foreign-filters.mjs';
+import { explainAlreadyFiltered, splitAgySpillFooter } from '../policy/foreign-filters.mjs';
 
 import { ANSI_RE, DIVIDER_RE, collapseTerminalRedraws, foldCarriageReturns, foldLongLine, trimTrailingHorizWs, collapsePaddingOutsideQuotes, collapseDotLeaders, foldLsLongListings, revealHiddenUnicode } from '../rules/terminal.mjs';
 import { redactSecrets, redactCredentialFileMatches, detectHiddenPromptInjection } from '../rules/privacy.mjs';
@@ -131,21 +131,23 @@ export function createEngine(config = {}, deps = {}) {
     // Run Privacy Shield BEFORE early layout/spill/JSON exits so fenced code blocks,
     // foreign filter markers (`[... omitted by tokf]`, `Full output saved:`), or
     // Code Mode JSON can never smuggle unredacted secrets or hidden prompt injections.
-    if (doPromptInj && ctx.preserveJson !== true) {
-      const pi = detectHiddenPromptInjection(text, rules);
-      if (pi.warned) {
-        text = pi.text;
-        privacyTouched = true;
+    if (!ctx._subChunk) {
+      if (doPromptInj && ctx.preserveJson !== true) {
+        const pi = detectHiddenPromptInjection(text, rules);
+        if (pi.warned) {
+          text = pi.text;
+          privacyTouched = true;
+        }
       }
-    }
-    if (doSecretRedact) {
-      const sr = redactSecrets(text, rules);
-      if (sr.count > 0) {
-        text = sr.text;
-        privacyTouched = true;
+      if (doSecretRedact) {
+        const sr = redactSecrets(text, rules);
+        if (sr.count > 0) {
+          text = sr.text;
+          privacyTouched = true;
+        }
       }
+      if (privacyTouched) privacyBaseText = text;
     }
-    if (privacyTouched) privacyBaseText = text;
 
     // Code Mode protection: leave valid whole JSON byte-for-byte intact (apart from secret redaction)
     if (ctx.preserveJson === true) {
@@ -155,14 +157,39 @@ export function createEngine(config = {}, deps = {}) {
       } catch {}
     }
 
-    // Idempotency & foreign-plugin coexistence: never re-fold already-filtered outputs
+    // Idempotency & foreign-plugin coexistence: never re-fold already-filtered outputs.
+    // Exception in `smart` mode: for a trailing `agy-fast` spill footer, structurally compress
+    // only the raw preview body above it (never mutating the footer path or saving a second raw file).
     if (DIFF_PREVIEW_RE.test(rawText)) return unchanged('already-filtered', 'diff-preview');
     if (!ctx.allowRefold) {
       const alreadyKind = explainAlreadyFiltered(rawText);
-      if (alreadyKind) return unchanged('already-filtered', alreadyKind);
+      if (alreadyKind) {
+        if (alreadyKind === 'agy-spill' && mode === 'smart' && !ctx._subChunk) {
+          const split = splitAgySpillFooter(text);
+          if (split && split.body.length >= 32) {
+            const sub = process(split.body, {
+              ...ctx,
+              _subChunk: true,
+              allowRefold: false,
+              persistRaw: false,
+              maxLines: Infinity,
+              maxChars: Infinity
+            });
+            if (sub.changed && sub.rules.length > 0) {
+              for (const r of sub.rules) rules.add(r);
+              const sep = sub.text.endsWith('\n') ? '' : '\n';
+              const candidate = `${sub.text}${sep}${split.footer}${split.trailingNewline}`;
+              const guard = enforcePostGuards(rawText, candidate, {
+                hadRules: rules.size > 0,
+                allowExpansion: privacyTouched
+              });
+              if (guard.ok) return finish(guard.text, 'rules-applied');
+            }
+          }
+        }
+        return unchanged('already-filtered', alreadyKind);
+      }
     }
-    const layoutKind = explainSensitiveLayout(rawText, ctx.cmd);
-    if (layoutKind) return unchanged('protected-layout', layoutKind);
 
     // Only the outermost call can persist the original, at most once even if a
     // guard rejects a candidate. A disabled or failed write is not a raw link.
@@ -220,6 +247,30 @@ export function createEngine(config = {}, deps = {}) {
       rawPath = '';
       return lines;
     };
+
+    const layoutKind = explainSensitiveLayout(rawText, ctx.cmd);
+    if (layoutKind) {
+      // For oversized non-source command outputs in `smart` mode (e.g. 27 KB script output containing
+      // an embedded ``` block), keep every retained line verbatim (skipping whitespace/dict rules)
+      // while still enforcing host budget folding + Zstd raw recall.
+      if (mode === 'smart' && !ctx._subChunk && !isSourceReadCmd(ctx.cmd)) {
+        const normLines = text.replace(/\r\n/g, '\n').split('\n');
+        const bodyCount = normLines.at(-1) === '' ? normLines.length - 1 : normLines.length;
+        if (text.length > maxChars || bodyCount > maxLines) {
+          const folded = budgetLines(normLines);
+          if (folded !== normLines && rules.has('head-tail-fold')) {
+            let candidate = folded.join('\n');
+            if (hadTrailingNewline && !candidate.endsWith('\n')) candidate += '\n';
+            const guard = enforcePostGuards(rawText, candidate, {
+              hadRules: true,
+              allowExpansion: privacyTouched
+            });
+            if (guard.ok) return finish(guard.text, 'budget-folded');
+          }
+        }
+      }
+      return unchanged('protected-layout', layoutKind);
+    }
 
     // Phase 2a: Terminal redraws (ESC[K]/\b), ANSI, hidden-unicode, \r progress
     if (mode === 'smart' && allow('ansi') && allow('cr-progress') && (text.includes('\b') || /\x1b\[[012]?K/.test(text))) {

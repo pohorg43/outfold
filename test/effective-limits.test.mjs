@@ -30,10 +30,10 @@ function sandbox(global, project, run) {
   }
 }
 
-test('a global 75 lines loses to all six host presets; saving equal values makes them explicit', () => {
+test('a global 75 lines loses to all seven host presets; saving equal values makes them explicit', () => {
   sandbox({ budgets: { maxLines: 75 } }, { budgets: { maxLines: 55 } }, options => {
     const { budgets } = limits(options);
-    const lines = { cli: 75, agy: 220, opencode: 400, pi: 400, claude: 300, dsh: 400, codex: 300 };
+    const lines = { cli: 75, agy: 220, opencode: 400, pi: 400, claude: 300, dsh: 400, codex: 300, hermes: 400 };
     assert.deepEqual(Object.keys(budgets).sort(), Object.keys(lines).sort());
     for (const [host, value] of Object.entries(lines)) {
       assert.deepEqual(budgets[host].maxLines, { value, source: host === 'cli' ? 'global' : 'host-preset' });

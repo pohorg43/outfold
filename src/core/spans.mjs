@@ -12,6 +12,16 @@ const YAML_ROOT_RE = /^(?:---[ \t]*\r?\n)?[|>][1-9+-]{0,2}[ \t]*(?:#[^\r\n]*)?\r
 const MULTILINE_STRING_RE = /^[ \t]*(?:(?:[\w$.]+[ \t]+)?[\w$.]+[ \t]*[:=][ \t]*|(?:echo|printf)[ \t]+)?(?:"(?:[^"\\\r\n]|\\.)*|'(?:[^'\\\r\n]|\\.)*)\r?\n/m;
 const SOURCE_RE = /^[ \t]*(?:export[ \t]+)?(?:const|let|var|function|class|def|import|public|private)[ \t]+\w/;
 const SOURCE_CMD_RE = /^(?:cat|head|tail|type|get-content|gc)[ \t].*(?:\.(?:[cm]?[jt]sx?|py|rb|go|rs|[ch](?:pp)?|java|kt|cs|sh|ps1|ya?ml|toml|sql)|Makefile)["']?(?:\s|$)/i;
+const SEARCH_CMD_RE = /(?:batch_search|\bgrep\b|\brg\b|\bripgrep\b|\bsearch_files\b)/i;
+const SEARCH_BATCH_HDR_RE = /^## Query \d+ \[[a-z]+\]/m;
+
+export function isSourceReadCmd(cmd) {
+  return SOURCE_CMD_RE.test(String(cmd || ''));
+}
+
+function isSearchOutput(text, cmd) {
+  return SEARCH_CMD_RE.test(String(cmd || '')) || SEARCH_BATCH_HDR_RE.test(text.slice(0, 512));
+}
 
 function hasMultilineTemplate(text) {
   if (!text.includes('`') || !/(?:^|[=(:,>{]|\breturn)[ \t]*[\w$.]*`/m.test(text)) return false;
@@ -26,6 +36,10 @@ function hasMultilineTemplate(text) {
 }
 
 export function explainSensitiveLayout(text, cmd) {
+  // Search/grep outputs return disconnected code snippets where unpaired backticks,
+  // quotes, or ``` lines are normal and must not disable search-compact/path-tree.
+  if (isSearchOutput(text, cmd)) return null;
+
   // Most logs have none of the delimiters that introduce a literal.
   if (text.includes('\n') && /["'`~<>|]/.test(text)) {
     if (FENCED_RE.test(text)) return 'fenced-code';

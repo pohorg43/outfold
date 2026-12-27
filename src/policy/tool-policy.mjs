@@ -5,9 +5,10 @@
  */
 
 const BUILTIN_FILTERABLE = new Set([
-  'bash', 'shell', 'run_command', 'powershell', 'pwsh',
-  'grep', 'ripgrep', 'rg', 'glob', 'find', 'ls',
-  'webfetch', 'web_fetch', 'websearch', 'web_search'
+  'bash', 'shell', 'run_command', 'powershell', 'pwsh', 'terminal',
+  'grep', 'ripgrep', 'rg', 'glob', 'find', 'ls', 'search_files',
+  'webfetch', 'web_fetch', 'web_extract', 'websearch', 'web_search',
+  'execute_code'
 ]);
 
 const IMMUTABLE_FILE_IO_RE =

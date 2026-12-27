@@ -5,6 +5,59 @@
 import { safePrefixEnd } from './terminal.mjs';
 
 /**
+ * Conservative lower-bound estimate of `cl100k_base` BPE tokens for dictionary guards.
+ * Prevents char-shrinking rules (`$P`, `$V1`, `$C1`, `[prefix ...]`) from expanding BPE tokens
+ * when replacing long whitespace runs (`16 spaces` = 1 token) or short common English segments.
+ */
+function estimateMinBpeTokens(raw, { quoted = false } = {}) {
+  let s = String(raw || '');
+  if (!s) return 0;
+  let quoteBonus = 0;
+  if (quoted && s.length >= 2 && ((s[0] === '"' && s.at(-1) === '"') || (s[0] === "'" && s.at(-1) === "'"))) {
+    s = s.slice(1, -1);
+    // Opening quote often merges with `=`/`,`, closing quote merges with `\n`/`,` -> at most +1 net token.
+    quoteBonus = 1;
+  }
+  let tokens = quoteBonus;
+  let punct = 0;
+  for (let i = 0; i < s.length; ) {
+    const ch = s[i];
+    if (ch === ' ' || ch === '\t') {
+      let j = i + 1;
+      while (j < s.length && (s[j] === ' ' || s[j] === '\t')) j++;
+      // BPE merges up to 16-32 consecutive spaces into 1 token (and space+word often merges).
+      if (j - i >= 2) tokens += Math.ceil((j - i) / 16);
+      i = j;
+      continue;
+    }
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
+      let j = i + 1;
+      let camelSplits = 0;
+      while (j < s.length && ((s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= 'a' && s[j] <= 'z'))) {
+        if (s[j] >= 'A' && s[j] <= 'Z' && s[j - 1] >= 'a' && s[j - 1] <= 'z') camelSplits++;
+        j++;
+      }
+      // Common English words up to ~14 chars (`authentication`, `configuration`) are 1 BPE token.
+      tokens += Math.max(1 + camelSplits, Math.ceil((j - i) / 14));
+      i = j;
+      continue;
+    }
+    if (ch >= '0' && ch <= '9') {
+      let j = i + 1;
+      while (j < s.length && s[j] >= '0' && s[j] <= '9') j++;
+      tokens += Math.ceil((j - i) / 3);
+      i = j;
+      continue;
+    }
+    punct++;
+    i++;
+  }
+  // Single separators (`-`, `_`, `.`, `/`) frequently merge with the following subword in BPE.
+  tokens += Math.floor(punct / 2);
+  return tokens;
+}
+
+/**
  * Finds up to two deep repeated directory prefixes (`$P` and `$P2`, absolute OR relative, POSIX, `file:///`, or Windows `\`)
  * and folds them reversibly with a legend line.
  */
@@ -38,7 +91,7 @@ export function foldRepeatedDeepPathPrefix(text, rules, allow = () => true, home
     return cur;
   }
 
-  const findBestPrefix = (srcText) => {
+  const findBestPrefix = (srcText, tagTok) => {
     const dirCounts = new Map();
     const pathRe = /(?:^|[\s:'"(,]|file:\/\/)((?:~|\$P|\/[a-zA-Z0-9._-]+|[a-zA-Z0-9._-]+)(?:\/[a-zA-Z0-9._-]+){2,}\/)/g;
     let m;
@@ -89,10 +142,13 @@ export function foldRepeatedDeepPathPrefix(text, rules, allow = () => true, home
     for (const [prefix, count] of dirCounts.entries()) {
       if (count >= 4) {
         const savings = (prefix.length - 3) * count - (prefix.length + 10);
-        if (savings > bestSavings) {
-          bestSavings = savings;
-          bestPrefix = prefix;
-        }
+        if (savings <= bestSavings) continue;
+        // Require positive estimated BPE token savings so short 3-4 segment paths don't expand cl100k_base.
+        const estTok = estimateMinBpeTokens(prefix);
+        const tokSavings = (estTok - tagTok) * count - (estTok + tagTok + 4);
+        if (tokSavings < 2) continue;
+        bestSavings = savings;
+        bestPrefix = prefix;
       }
     }
     return { bestPrefix, bestSavings };
@@ -103,7 +159,7 @@ export function foldRepeatedDeepPathPrefix(text, rules, allow = () => true, home
   const usedPrefixes = new Set();
   if (cur.includes('/') || cur.includes('\\')) {
     for (let i = 0; i < pathTags.length; i++) {
-      const found = findBestPrefix(cur);
+      const found = findBestPrefix(cur, i === 0 ? 3 : 4);
       if (!found.bestPrefix || found.bestSavings < minPathSavings[i]) break;
       if (usedPrefixes.has(found.bestPrefix)) break;
       const sep = found.bestPrefix.endsWith('\\') ? '\\' : '/';
@@ -385,60 +441,6 @@ export function foldRepeatedSymbols(text, rules) {
  * into a compact dictionary (`[$V1 = ...]`) when net byte savings >= 120 B.
  * Skipped on NDJSON streams so strict NDJSON stays 100% valid JSONL.
  */
-/**
- * Conservative lower-bound estimate of `cl100k_base` BPE tokens for dictionary guards.
- * Prevents char-shrinking rules (`$V1`, `$C1`, `[prefix ...]`) from expanding BPE tokens
- * when replacing long whitespace runs (`16 spaces` = 1 token) or 2 common English BPE words
- * (`production-cluster` = 2 tokens, `"authentication_provider"` = 3 tokens in context).
- */
-function estimateMinBpeTokens(raw, { quoted = false } = {}) {
-  let s = String(raw || '');
-  if (!s) return 0;
-  let quoteBonus = 0;
-  if (quoted && s.length >= 2 && ((s[0] === '"' && s.at(-1) === '"') || (s[0] === "'" && s.at(-1) === "'"))) {
-    s = s.slice(1, -1);
-    // Opening quote often merges with `=`/`,`, closing quote merges with `\n`/`,` -> at most +1 net token.
-    quoteBonus = 1;
-  }
-  let tokens = quoteBonus;
-  let punct = 0;
-  for (let i = 0; i < s.length; ) {
-    const ch = s[i];
-    if (ch === ' ' || ch === '\t') {
-      let j = i + 1;
-      while (j < s.length && (s[j] === ' ' || s[j] === '\t')) j++;
-      // BPE merges up to 16-32 consecutive spaces into 1 token (and space+word often merges).
-      if (j - i >= 2) tokens += Math.ceil((j - i) / 16);
-      i = j;
-      continue;
-    }
-    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
-      let j = i + 1;
-      let camelSplits = 0;
-      while (j < s.length && ((s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= 'a' && s[j] <= 'z'))) {
-        if (s[j] >= 'A' && s[j] <= 'Z' && s[j - 1] >= 'a' && s[j - 1] <= 'z') camelSplits++;
-        j++;
-      }
-      // Common English words up to ~14 chars (`authentication`, `configuration`) are 1 BPE token.
-      tokens += Math.max(1 + camelSplits, Math.ceil((j - i) / 14));
-      i = j;
-      continue;
-    }
-    if (ch >= '0' && ch <= '9') {
-      let j = i + 1;
-      while (j < s.length && s[j] >= '0' && s[j] <= '9') j++;
-      tokens += Math.ceil((j - i) / 3);
-      i = j;
-      continue;
-    }
-    punct++;
-    i++;
-  }
-  // Single separators (`-`, `_`, `.`, `/`) frequently merge with the following subword in BPE.
-  tokens += Math.floor(punct / 2);
-  return tokens;
-}
-
 export function foldRepeatedLiterals(text, rules) {
   if (text.length < 180 || text.includes('$V1') || text.includes('${V1}')) return text;
 

@@ -32,14 +32,25 @@ test('Privacy Shield runs before protected-layout, already-filtered, preserveJso
   assert.equal(rFenced.text.includes(secret), false);
   assert.ok(rFenced.rules.includes('secret-redact'));
 
-  // 2. Foreign spill footer (`already-filtered`) must still redact secrets without refolding layout
-  const spill = `Line 1        padded\nTOKEN=${ghp}\n... [Full output saved: /tmp/spill-1.txt (12.0 KB); inspect with read_file(StartLine, EndLine) or batch_search]\n`;
+  // 2a. Non-trailing foreign spill (`already-filtered`) must still redact secrets without refolding layout
+  const topSpill = `Full output saved: /tmp/spill-0.txt\nLine 1        padded\nTOKEN=${ghp}\n`;
+  const rTopSpill = engine.process(topSpill, { cmd: 'mcp_agy-fast_fast_batch_search', tool: 'mcp_agy-fast_fast_batch_search' });
+  assert.equal(rTopSpill.changed, true);
+  assert.equal(rTopSpill.reason, 'privacy-shield');
+  assert.equal(rTopSpill.detail, 'agy-spill');
+  assert.equal(rTopSpill.text.includes(ghp), false);
+  assert.ok(rTopSpill.text.includes('Line 1        padded'), 'must not refold col-padding on non-trailing spill');
+
+  // 2b. Trailing bracketed agy-fast spill footer redacts secrets AND compresses preview body while keeping footer intact
+  const spillFooter = '... [Full output saved: /tmp/spill-1.txt (12.0 KB); inspect with read_file(StartLine, EndLine) or batch_search]';
+  const spill = `Line 1        padded\nTOKEN=${ghp}\n${spillFooter}\n`;
   const rSpill = engine.process(spill, { cmd: 'mcp_agy-fast_fast_batch_search', tool: 'mcp_agy-fast_fast_batch_search' });
   assert.equal(rSpill.changed, true);
-  assert.equal(rSpill.reason, 'privacy-shield');
-  assert.equal(rSpill.detail, 'agy-spill');
+  assert.equal(rSpill.reason, 'rules-applied');
   assert.equal(rSpill.text.includes(ghp), false);
-  assert.ok(rSpill.text.includes('Line 1        padded'), 'must not refold col-padding on spilled output');
+  assert.ok(rSpill.rules.includes('secret-redact'));
+  assert.ok(rSpill.rules.includes('col-padding'));
+  assert.ok(rSpill.text.includes(spillFooter), 'spill footer must stay byte-for-byte intact');
 
   // 3. Code Mode JSON (`preserveJson: true`) must redact secrets while keeping valid JSON
   const rawJson = JSON.stringify({ apiKey: secret, count: 42 }, null, 2);
@@ -298,5 +309,87 @@ test('POSIX quoted-space env assignments, line continuations, OpenCode umask pro
   assert.equal(rComp.changed, true, `expected compression instead of ${rComp.reason}`);
   assert.ok(rComp.savedChars > 4000, `expected >4000 savedChars, got ${rComp.savedChars}`);
   assert.ok(rComp.text.includes('@@ -10,3 +10,3 @@\n const keep = true;\n-const oldVal = 1;\n+const newVal = 2;'));
+});
+
+test('v1.11.0 compression & privacy fixes: search layout bypass, oversized protected-layout budget fold, path-prefix BPE guard, and .NET bucket sanitization', () => {
+  const cfg = { ...loadConfig({ env: {} }), budgets: { maxChars: 9200, maxLines: 220 } };
+  let savedRawCount = 0;
+  const engine = createEngine(cfg, {
+    saveRaw: () => {
+      savedRawCount++;
+      return { path: '/tmp/raw-mock.zst', id: 'raw-mock', compressed: true, truncated: false, savedBytes: 100, totalBytes: 100 };
+    }
+  });
+
+  // 1. Search output (`batch_search` / `## Query 1 [text]`) containing unpaired backticks & fenced code still compresses
+  const searchWithTicks = [
+    '## Query 1 [text] template',
+    ...Array.from({ length: 18 }, (_, i) => `packages/core/src/components/editor/file${i}.ts:${i + 1}: const msg = \`unpaired template ${i}`),
+    'docs/guide.md:10: ```ts',
+    'docs/guide.md:11: const x = 1;',
+    'docs/guide.md:12: ```'
+  ].join('\n') + '\n';
+  const rSearch = engine.process(searchWithTicks, { cmd: 'mcp_agy-fast_fast_batch_search', tool: 'mcp_agy-fast_fast_batch_search' });
+  assert.equal(rSearch.changed, true, `expected search output to compress, got ${rSearch.reason}:${rSearch.detail || ''}`);
+  assert.notEqual(rSearch.reason, 'protected-layout');
+
+  // 2. Oversized non-source output (>9200 chars) containing ``` gets budget-folded with raw recall; source reads stay verbatim
+  const bigFencedScript = [
+    '=== report start ===',
+    '```markdown',
+    ...Array.from({ length: 260 }, (_, i) => `section-${i}: payload=${'x'.repeat(60)}`),
+    '```',
+    '=== report end ==='
+  ].join('\n') + '\n';
+  assert.ok(bigFencedScript.length > 9200);
+  const rScript = engine.process(bigFencedScript, { cmd: 'foreach + try', tool: 'shell' });
+  assert.equal(rScript.changed, true);
+  assert.equal(rScript.reason, 'budget-folded');
+  assert.ok(rScript.rules.includes('head-tail-fold'));
+  assert.equal(rScript.rawPath, '/tmp/raw-mock.zst');
+  assert.ok(savedRawCount >= 1);
+  assert.ok(rScript.outChars < bigFencedScript.length * 0.65);
+
+  const rSource = engine.process(bigFencedScript, { cmd: 'cat example.js', tool: 'shell' });
+  assert.equal(rSource.changed, false);
+  assert.equal(rSource.reason, 'protected-layout');
+
+  // 3. `path-prefix` BPE guard prevents token expansion on short 3-segment paths repeated 4-6x
+  const shortPaths = [
+    'src/app/core/alpha.ts',
+    'src/app/core/beta.ts',
+    'src/app/core/gamma.ts',
+    'src/app/core/delta.ts',
+    'src/app/core/epsilon.ts'
+  ].join('\n') + '\n';
+  const rShortPaths = engine.process(shortPaths, { cmd: 'git diff --name-only', tool: 'shell' });
+  const mShort = countTokensMetrics(shortPaths, rShortPaths.text);
+  assert.ok(mShort.savedTokens >= 0, `path-prefix expanded BPE tokens by ${-mShort.savedTokens}\n${rShortPaths.text}`);
+
+  // Genuinely long deep paths still fold cleanly and save BPE tokens
+  const longPaths = Array.from(
+    { length: 8 },
+    (_, i) => `/workspace/company/monorepo/packages/backend/services/billing/src/handlers/file_${i}.ts`
+  ).join('\n') + '\n';
+  const rLongPaths = engine.process(longPaths, { cmd: 'find . -name "*.ts"', tool: 'shell' });
+  assert.ok(rLongPaths.rules.includes('path-prefix') || rLongPaths.rules.includes('path-tree'));
+  assert.ok(countTokensMetrics(longPaths, rLongPaths.text).savedTokens > 0);
+
+  // Embedded short repeated paths inside mixed text (triggers `path-prefix` directly, not `path-tree`)
+  const mixedShortPaths = [
+    'checked C:\\Users\\dev\\app\\alpha.ts ok',
+    'checked C:\\Users\\dev\\app\\beta.ts ok',
+    'checked C:\\Users\\dev\\app\\gamma.ts ok',
+    'checked C:\\Users\\dev\\app\\delta.ts ok'
+  ].join('\n') + '\n';
+  const rMixedShort = engine.process(mixedShortPaths, { cmd: 'python check.py', tool: 'shell' });
+  assert.ok(countTokensMetrics(mixedShortPaths, rMixedShort.text).savedTokens >= 0);
+
+  // 4. PowerShell static .NET method calls strip `($var,` arguments from diagnostic buckets
+  const cleanedBucket = sanitizeBucketLabel('get-content + [system.io.file]::writealltext($tmp,');
+  assert.equal(cleanedBucket.includes('$'), false, `leaked PowerShell var: ${cleanedBucket}`);
+  assert.equal(cleanedBucket.includes('('), false, `leaked call args: ${cleanedBucket}`);
+  const descBucket = describeCommandBucket('Get-Content a.txt; [System.IO.File]::WriteAllText($tmp, $body)');
+  assert.equal(descBucket.includes('$'), false, `leaked PowerShell var in describeCommandBucket: ${descBucket}`);
 });
 

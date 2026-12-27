@@ -2,7 +2,7 @@
 
 > **English:** [README.md](./README.md) · **Архитектура:** [ARCHITECTURE.md](./ARCHITECTURE.md)
 
-Детерминированный **компрессор выводов инструментов** для AI-агентов (**Antigravity**, **OpenCode 1.x и 2.x**, **Pi**, **Claude Code**, **DeepSeek Harness**, **Codex** и универсальный CLI) — чистый модульный Node.js ESM (`>= 24`) без сборки и npm-зависимостей, 100% офлайн-рантайм, единое ядро + тонкие делегаты, лаконичный alternate-screen TUI и модульный конвейер lossless и smart сжатия.
+Детерминированный **компрессор выводов инструментов** для AI-агентов (**Antigravity**, **OpenCode 1.x и 2.x**, **Pi**, **Claude Code**, **DeepSeek Harness**, **Codex**, **Hermes Agent** и универсальный CLI) — чистый модульный Node.js ESM (`>= 24`) без сборки и npm-зависимостей, 100% офлайн-рантайм, единое ядро + тонкие делегаты, лаконичный alternate-screen TUI и модульный конвейер lossless и smart сжатия.
 
 ## Зачем outfold? (в сравнении с RTK и tokf)
 
@@ -17,7 +17,7 @@
 | Строгий обратимый режим `lossless` (`richness = 1.0`) | **Да** | Нет | Нет |
 | CI-инварианты (детерминизм, идемпотентность, скрытые ошибки, diff/JSON) | **Да** | Частично | На каждый фильтр |
 | Встроенный каскад с RTK (автообход lossy-перезаписей `find`/`diff`/`grep`) | **Да** | — | Вручную |
-| Мульти-агентность из коробки (Antigravity, OpenCode, Pi, Claude Code, DeepSeek Harness, Codex, CLI) | **Да** | В основном Claude/CLI | В основном Claude/CLI |
+| Мульти-агентность из коробки (Antigravity, OpenCode, Pi, Claude Code, DeepSeek Harness, Codex, Hermes Agent, CLI) | **Да** | В основном Claude/CLI | В основном Claude/CLI |
 | Чистый Node.js ESM без сборки (без Rust-бинаря и нативных зависимостей) | **Да** | Rust-бинарь | Rust-бинарь |
 
 > **Уже используете RTK?** Оставьте его. `outfold` запускает опциональный каскад `rtk → outfold`: RTK обрабатывает команды, которые сжимает чисто (`git status`, `docker ps`, `kubectl`), а `outfold` забирает команды, где RTK теряет детали (`find`, `grep`/`rg`, `git diff`, `ls -la`, `cat`, `curl`), и сворачивает всё, что RTK не покрывает.
@@ -105,6 +105,6 @@ outfold uninstall --yes               # полное удаление делег
 
 ## Лицензия
 
-Для точного подсчёта изменённых выводов включено минимальное подмножество `gpt-tokenizer` (`cl100k_base`, MIT): до 10 млн символов в фоновом воркере для CLI-хуков и крупных post-tool выводов (и до 1 млн символов синхронно внутри процесса для OpenCode/Pi/DeepSeek Harness). Это справочная токенизация, а не биллинговые токены провайдера.
+Для точного подсчёта изменённых выводов включено минимальное подмножество `gpt-tokenizer` (`cl100k_base`, MIT): до 10 млн символов в фоновом воркере для CLI-хуков и крупных post-tool выводов (и до 1 млн символов синхронно внутри процесса для OpenCode/Pi/DeepSeek Harness/Hermes Agent). Это справочная токенизация, а не биллинговые токены провайдера.
 
 [MIT](./LICENSE)

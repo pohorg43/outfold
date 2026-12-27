@@ -56,7 +56,8 @@ export const DEFAULT_CONFIG = Object.freeze({
     pi: { budgets: { maxChars: 24000, maxLines: 400 } },
     claude: { budgets: { maxChars: 16000, maxLines: 300 } },
     dsh: { budgets: { maxChars: 24000, maxLines: 400 } },
-    codex: { budgets: { maxChars: 16000, maxLines: 300 }, windowsShell: 'auto' }
+    codex: { budgets: { maxChars: 16000, maxLines: 300 }, windowsShell: 'auto' },
+    hermes: { budgets: { maxChars: 24000, maxLines: 400 } }
   }
 });
 

@@ -130,17 +130,23 @@ const NON_EXEC_EXT_RE = /\.(?:zip|tar|gz|tgz|bz2|xz|zst|7z|rar|json|jsonl|ndjson
 const SUBCMD_BINS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'git', 'gh', 'cargo', 'docker', 'kubectl', 'adb', 'go', 'dotnet', 'pip', 'pip3', 'uv']);
 
 function cleanExecutableToken(tok) {
-  return String(tok || '')
+  const s = String(tok || '')
     .replace(/^['"(]+|['")]+$/g, '')
     .replace(/^.*[\\/]/, '')
     .replace(/\.(?:exe|cmd|bat)$/i, '')
     .toLowerCase();
+  // Strip trailing PowerShell .NET method call arguments like `[system.io.file]::writealltext($tmp,`
+  if (s.includes('::') && s.includes('(')) {
+    return s.slice(0, s.indexOf('('));
+  }
+  return s;
 }
 
 function isBogusVerbToken(tok) {
   if (!tok) return true;
   if (tok === '\\' || tok === ':' || tok === '[' || tok === ']' || tok === '{' || tok === '}') return true;
   if (tok.startsWith('-')) return true;
+  if (/\$[A-Za-z_]/.test(tok)) return true;
   if (NON_EXEC_EXT_RE.test(tok)) return true;
   return false;
 }
@@ -154,7 +160,8 @@ export function sanitizeBucketLabel(bucket) {
   let hadVar = false;
   let hadHeredoc = false;
   for (const p of parts) {
-    const t = p.trim();
+    let t = p.trim();
+    if (t.includes('::') && t.includes('(')) t = t.slice(0, t.indexOf('('));
     if (/^\$env:/i.test(t)) {
       hadEnv = true;
       continue;
