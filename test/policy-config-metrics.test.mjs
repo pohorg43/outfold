@@ -85,6 +85,9 @@ test('Config precedence, Tool/MCP policy, Shell policy, RTK attribution, and Tok
       fs.mkdirSync(path.join(pluginsRoot, 'agy-fast'), { recursive: true });
       fs.writeFileSync(path.join(pluginsRoot, 'agy-fast', 'hooks.json'), '{}');
       assert.equal(agyAdapter.doctor({ state: agyAdapter.detect({ HOME: tmpDoc }), runtimeDir: rtDir }).ok, true);
+      // Installed delegate passes explicit outerShell (`bash` on POSIX, `powershell` on win32)
+      const agyHookSrc = fs.readFileSync(path.join(state.installDir, 'scripts', 'hook.mjs'), 'utf8');
+      assert.ok(agyHookSrc.includes("outerShell: process.platform === 'win32' ? 'powershell' : 'bash'"), agyHookSrc);
       // Conflicting neighbor hooking PreToolUse run_command MUST trigger conflict
       fs.mkdirSync(path.join(pluginsRoot, 'Agy-Context-Saver'), { recursive: true });
       fs.writeFileSync(path.join(pluginsRoot, 'Agy-Context-Saver', 'hooks.json'), '{"PreToolUse":[{"matcher":"run_command"}]}');

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createEngine } from '../src/core/engine.mjs';
 import { CATEGORIES, OPT_IN_RULES, DEFAULT_RULE_COUNT } from '../src/core/registry.mjs';
 import { normalizeConfig } from '../src/config/schema.mjs';
+import { countTokensMetrics } from '../src/metrics/tokenizer.mjs';
 
 test('Rule modules, category gating, and ReDoS performance guard', async (t) => {
   const mk = (patch = {}) => createEngine(normalizeConfig({ rawCache: { enabled: false }, ...patch }), { homeDir: '/home/dev' });
@@ -886,7 +887,7 @@ test('Rule modules, category gating, and ReDoS performance guard', async (t) => 
     assert.ok(rPush.text.includes('remote: warning: branch protection active'), rPush.text);
     assert.ok(rPush.text.includes('* [new branch] feat/demo -> feat/demo'), rPush.text);
     assert.ok(rPush.text.includes('create 100644'), rPush.text);
-    assert.ok(rPush.text.includes('BigFile.kt | 224 (+)'), rPush.text);
+    assert.ok(rPush.text.includes('BigFile.kt | 224 +'), rPush.text);
     assert.equal(mk({ mode: 'smart' }).process(rPush.text, { allowRefold: true }).text, rPush.text);
 
     // 3. Verbose git status hints stripped in smart mode (preserved in lossless)
@@ -997,5 +998,172 @@ test('Rule modules, category gating, and ReDoS performance guard', async (t) => 
     const rVal = mk({ mode: 'lossless' }).process(overlap);
     assert.ok(rVal.rules.includes('val-dict'));
     assert.ok(!rVal.text.includes('$V2 ='), `overlapping quoted literal should not create $V2:\n${rVal.text}`);
+  });
+
+  await t.test('v1.12.1 audit fixes: git-ops bare bars & recall threshold, single-file grep -n, duplicate (in path), 2-seg POSIX path-prefix', () => {
+    // 1. git-ops uses bare +/-/+- bars and skips saveRaw / recall footer for decorative smart rewrites
+    let rawSaves = 0;
+    const mkSpy = () => createEngine(
+      normalizeConfig({ mode: 'smart', rawCache: { enabled: true } }),
+      { homeDir: '/home/dev', saveRaw: () => { rawSaves++; return { id: 'r111111111111', path: '/tmp/r111111111111.zst', compressed: true }; } }
+    );
+    const gitStat = [
+      ' .github/workflows/build.yml |   6 +-',
+      ' module.prop                 |   4 +-',
+      ' src/overridify-scan.c       | 553 ++++++++++++++++++++++++++++++++++++++------',
+      ' src/removed-helper.c        |  42 ------------------------',
+      ' 4 files changed, 483 insertions(+), 122 deletions(-)'
+    ].join('\n') + '\n';
+    const rStat = mkSpy().process(gitStat, { cmd: 'git show --stat HEAD' });
+    assert.ok(rStat.rules.includes('git-ops'), `rules: ${rStat.rules}`);
+    assert.ok(rStat.text.includes('overridify-scan.c | 553 +-'), rStat.text);
+    assert.ok(rStat.text.includes('removed-helper.c |  42 -'), rStat.text);
+    assert.equal(rawSaves, 0, 'decorative git --stat compaction must not trigger saveRaw');
+    assert.equal(rStat.rawPath, '');
+    assert.ok(!rStat.text.includes('[full output:'), rStat.text);
+    assert.ok(countTokensMetrics(gitStat, rStat.text).savedTokens > 0);
+    assert.equal(mkSpy().process(rStat.text, { cmd: 'git show --stat HEAD', allowRefold: true }).text, rStat.text);
+
+    // 2. engine standalone recall footer threshold: <160B saved skips saveRaw; >=160B saved emits footer
+    let spyCalls = 0;
+    const mkThresholdSpy = () => createEngine(
+      normalizeConfig({ mode: 'smart', rawCache: { enabled: true } }),
+      {
+        homeDir: '/home/dev',
+        saveRaw: () => { spyCalls++; return { id: 'r222222222222', path: '/tmp/r222222222222.zst', compressed: true }; },
+        formatRecallLabel: (info) => `full output: outfold get ${info.id}`
+      }
+    );
+    const smallLossy = [
+      '[feat/a 1234567] test',
+      'remote:',
+      "remote: Create a pull request for 'feat/a' on GitHub by visiting:",
+      'remote:   https://github.com/o/r/pull/new/feat/a',
+      'To https://github.com/o/r',
+      ' * [new branch] feat/a -> feat/a'
+    ].join('\n') + '\n';
+    const rSmall = mkThresholdSpy().process(smallLossy, { cmd: 'git push' });
+    assert.equal(spyCalls, 0, '<160B smart rewrite must skip saveRaw and footer');
+    assert.ok(!rSmall.text.includes('[full output:'), rSmall.text);
+
+    const bigLossy = [
+      '[feat/b 1234567] test',
+      'remote:',
+      "remote: Create a pull request for 'feat/b' on GitHub by visiting:",
+      'remote:   https://github.com/org-long-name/repo-long-name/pull/new/feat/very-long-branch-name-that-exceeds-160-bytes-easily',
+      'remote:',
+      'To https://github.com/org-long-name/repo-long-name',
+      ' * [new branch] feat/b -> feat/b'
+    ].join('\n') + '\n';
+    const rBig = mkThresholdSpy().process(bigLossy, { cmd: 'git push' });
+    assert.ok(spyCalls === 1, `>=160B smart rewrite must call saveRaw (got ${spyCalls})`);
+    assert.ok(rBig.text.includes('[full output: outfold get r222222222222]'), rBig.text);
+
+    // 3. Single-file `grep -n` (match-only with heavy indent + duplicate matches)
+    const grepMatch = [
+      '1412:                        strcpy(q->res, "DEFAULT_FALSE");',
+      '1424:                        strcpy(q->res, "DEFAULT_FALSE");',
+      '1426:                        strcpy(q->res, "DEFAULT_TRUE");',
+      '1435:                        strcpy(q->res, "DEFAULT_FALSE");',
+      '1777:                    strcpy(q->res, "DEFAULT_FALSE");',
+      '1779:                    strcpy(q->res, "DEFAULT_TRUE");'
+    ].join('\n') + '\n';
+    const rGrep = mk({ mode: 'smart' }).process(grepMatch, { cmd: 'grep -n DEFAULT_ src/scan.c' });
+    assert.ok(rGrep.rules.includes('search-compact'), `rules: ${rGrep.rules}`);
+    assert.ok(rGrep.text.includes('1412,1424,1435,1777: strcpy(q->res, "DEFAULT_FALSE");'), rGrep.text);
+    assert.ok(rGrep.text.includes('1426,1779: strcpy(q->res, "DEFAULT_TRUE");'), rGrep.text);
+    assert.ok(countTokensMetrics(grepMatch, rGrep.text).savedTokens > 0);
+    assert.equal(mk({ mode: 'smart' }).process(rGrep.text, { cmd: 'grep -n DEFAULT_ src/scan.c', allowRefold: true }).text, rGrep.text);
+
+    // Shape-only fallback (no grep in cmd)
+    const rGrepShape = mk({ mode: 'smart' }).process(grepMatch, { cmd: 'sh run.sh' });
+    assert.ok(rGrepShape.rules.includes('search-compact'), `shape-only rules: ${rGrepShape.rules}`);
+
+    // Single-file `grep -n -C` context mode with `--` separator preserves relative nesting
+    const grepCtx = [
+      '10-        if (ok) {',
+      '11:            doWork();',
+      '12-        }',
+      '--',
+      '20-        if (err) {',
+      '21:            fail();',
+      '22-        }'
+    ].join('\n') + '\n';
+    const rGrepCtx = mk({ mode: 'smart' }).process(grepCtx, { cmd: 'grep -n -C 1 foo bar.c' });
+    assert.ok(rGrepCtx.rules.includes('search-compact'), `rules: ${rGrepCtx.rules}`);
+    assert.ok(rGrepCtx.text.includes('10- if (ok) {\n11:     doWork();\n12- }\n--\n'), rGrepCtx.text);
+    assert.equal(mk({ mode: 'smart' }).process(rGrepCtx.text, { cmd: 'grep -n -C 1 foo bar.c', allowRefold: true }).text, rGrepCtx.text);
+
+    // Negative: timestamps must NOT trigger single-file grep -n
+    const tsLog = [
+      '12:34:56 info started',
+      '12:34:57 info running',
+      '12:34:58 info running',
+      '12:34:59 info running',
+      '12:35:00 info done',
+      '12:35:01 info closed'
+    ].join('\n') + '\n';
+    assert.ok(!mk({ mode: 'smart' }).process(tsLog, { cmd: 'app.log' }).rules.includes('search-compact'));
+
+    // 4. Redundant single-file header suppression under `## Query 1 ... (in <long path>)`
+    const longPath = 'core/root-engine/src/main/kotlin/com/nlsound/core/root/PureKotlinRootOps.kt';
+    const dupHdrSearch = [
+      `## Query 1 [regex] diskLibsPresent|loadedLibs (in ${longPath})`,
+      longPath,
+      '1762: val loadedLibs = findLoadedDolbyLibraries()',
+      '1763: val diskLibsPresent = hasDolbyLibsOnDisk()'
+    ].join('\n') + '\n';
+    const rDupHdr = mk({ mode: 'smart' }).process(dupHdrSearch, { cmd: 'mcp_agy-fast_fast_batch_search' });
+    assert.ok(rDupHdr.rules.includes('search-compact'), `rules: ${rDupHdr.rules}`);
+    assert.equal(rDupHdr.text.split(longPath).length - 1, 1, `expected path once:\n${rDupHdr.text}`);
+    assert.equal(mk({ mode: 'smart' }).process(rDupHdr.text, { cmd: 'mcp_agy-fast_fast_batch_search', allowRefold: true }).text, rDupHdr.text);
+
+    // 5. 2-segment POSIX absolute path-prefix (>=10 hits, len >=12, positive BPE savings)
+    const libs = Array.from({ length: 12 }, (_, i) => `    /system/lib64/libaudio_component_${i}.so`).join('\n') + '\n';
+    const rLibs = mk({ mode: 'lossless' }).process(libs);
+    assert.ok(rLibs.rules.includes('path-prefix'), `expected path-prefix on 12x /system/lib64/:\n${rLibs.text}`);
+    assert.ok(rLibs.text.includes('$P = /system/lib64'), rLibs.text);
+    assert.ok(countTokensMetrics(libs, rLibs.text).savedTokens > 0);
+    assert.equal(mk({ mode: 'lossless' }).process(rLibs.text, { allowRefold: true }).text, rLibs.text);
+
+    // Negative: <10 hits or relative 2-segment paths must NOT fold
+    const fewBins = Array.from({ length: 6 }, (_, i) => `    /system/bin/tool_${i}`).join('\n') + '\n';
+    const rFewBins = mk({ mode: 'lossless' }).process(fewBins);
+    assert.ok(!rFewBins.rules.includes('path-prefix'), rFewBins.text);
+    assert.ok(countTokensMetrics(fewBins, rFewBins.text).savedTokens >= 0);
+
+    const relTwoSeg = Array.from({ length: 15 }, (_, i) => `    foo/bar/item_${i}.txt`).join('\n') + '\n';
+    const rRelTwoSeg = mk({ mode: 'lossless' }).process(relTwoSeg);
+    assert.ok(!rRelTwoSeg.rules.includes('path-prefix'), rRelTwoSeg.text);
+
+    // 6. compiler-diag -> grep-group idempotency (gutter removal makes same-file diagnostics adjacent)
+    const fp = '/home/dev/overridify/src/overridify-scan.c';
+    const clangMulti = [
+      `${fp}:2761:36: warning: bitwise comparison always evaluates to false [-Wtautological-bitwise-compare]`,
+      ' 2761 | if ((ci & 0xFFE00C00u) == 0x1A9F0400u) {',
+      '      | ~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~',
+      `${fp}:3208:36: error: use of undeclared identifier 'g_use_regex'`,
+      ' 3208 | if (!g_use_regex) return 0;',
+      '      |      ^~~~~~~~~~~',
+      `${fp}:3208:60: error: use of undeclared identifier 'g_regex'`,
+      ' 3208 | if (regexec(&g_regex, p, 0, NULL, 0) == 0) return 1;',
+      '      |             ^~~~~~~',
+      `${fp}:3485:40: error: use of undeclared identifier 'g_use_regex'`,
+      ' 3485 | if (g_use_regex) return 2;',
+      '      |     ^~~~~~~~~~~',
+      `${fp}:3485:64: error: use of undeclared identifier 'g_regex'`,
+      ' 3485 | if (regexec(&g_regex, p, 0, NULL, 0) != 0) continue;',
+      '      |             ^~~~~~~',
+      '1 warning and 4 errors generated.'
+    ].join('\n') + '\n';
+    const rClang = mk({ mode: 'smart' }).process(clangMulti, { cmd: 'clang -c scan.c' });
+    assert.ok(rClang.rules.includes('compiler-diag'), `rules: ${rClang.rules}`);
+    assert.ok(rClang.rules.includes('grep-group'), `rules: ${rClang.rules}`);
+    assert.ok(countTokensMetrics(clangMulti, rClang.text).savedTokens > 0);
+    assert.equal(mk({ mode: 'smart' }).process(rClang.text, { cmd: 'clang -c scan.c', allowRefold: true }).text, rClang.text);
+    assert.equal(
+      mk({ mode: 'smart' }).process(rClang.text, { cmd: 'clang -c scan.c 2>&1 | grep -v note', allowRefold: true }).text,
+      rClang.text
+    );
   });
 });

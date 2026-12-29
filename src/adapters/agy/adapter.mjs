@@ -40,7 +40,7 @@ try {
       const { buildWrappedCommand } = await import(${JSON.stringify(runnerUrl)});
       const wrapped = buildWrappedCommand(String(tc.args.CommandLine), {
         host: 'agy',
-        ...(process.platform === 'win32' ? { outerShell: 'powershell' } : {}),
+        outerShell: process.platform === 'win32' ? 'powershell' : 'bash',
         config: cfg
       });
       if (wrapped.rewritten) out = { decision: 'allow', overwrite: { ...tc.args, CommandLine: wrapped.rewritten } };

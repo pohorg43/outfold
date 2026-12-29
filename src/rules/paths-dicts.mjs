@@ -147,17 +147,37 @@ export function foldRepeatedDeepPathPrefix(text, rules, allow = () => true, home
       }
     }
 
+    // 2-segment absolute POSIX directory prefixes (e.g. `/system/lib64/`, `/usr/local/`)
+    // Require higher repetition and tighter BPE guard in scoring loop below.
+    const twoSegRe = /(?:^|[\s:'"(,=])(\/[a-zA-Z0-9._-]{2,}\/[a-zA-Z0-9._-]{2,}\/)/g;
+    let tsm;
+    while ((tsm = twoSegRe.exec(srcText)) !== null) {
+      const p = tsm[1];
+      if (p.length < 12) continue;
+      const prefixStart = tsm.index + (tsm[0].length - p.length);
+      if (prefixStart >= 3 && srcText.slice(prefixStart - 3, prefixStart) === '://') continue;
+      if (prefixStart >= 1 && srcText[prefixStart - 1] === '/') continue;
+      dirCounts.set(p, (dirCounts.get(p) || 0) + 1);
+    }
+
     let bestPrefix = '';
     let bestSavings = 0;
     for (const [prefix, count] of dirCounts.entries()) {
-      const minCount = prefix.length >= 44 ? 3 : 4;
+      const isTwoSeg =
+        prefix.startsWith('/') &&
+        !prefix.startsWith('file://') &&
+        prefix.length < 22 &&
+        (prefix.match(/\//g) || []).length === 3;
+      const minCount = isTwoSeg ? 10 : prefix.length >= 44 ? 3 : 4;
       if (count >= minCount) {
         const savings = (prefix.length - 3) * count - (prefix.length + 10);
         if (savings <= bestSavings) continue;
         // Require positive estimated BPE token savings so short 3-4 segment paths don't expand cl100k_base.
         const estTok = estimateMinBpeTokens(prefix);
-        const tokSavings = (estTok - tagTok) * count - (estTok + tagTok + 4);
-        if (tokSavings < (count === 3 ? 3 : 2)) continue;
+        const effTagTok = isTwoSeg ? Math.max(1, tagTok - 1) : tagTok;
+        const tokSavings = (estTok - effTagTok) * count - (estTok + effTagTok + 4);
+        const minTokSavings = isTwoSeg ? 4 : count === 3 ? 3 : 2;
+        if (tokSavings < minTokSavings) continue;
         bestSavings = savings;
         bestPrefix = prefix;
       }
@@ -1239,6 +1259,7 @@ export function foldGitOps(lines, rules, mode = 'smart') {
     if (hasRemote || hasVerboseStatus || hasStatSummary) {
       const out = [];
       let smartChanged = false;
+      let needsRecall = false;
       let afterBanner = false;
       for (let i = 0; i < cur.length; i++) {
         const l = cur[i];
@@ -1254,6 +1275,7 @@ export function foldGitOps(lines, rules, mode = 'smart') {
           }
           if (afterBanner && GIT_REMOTE_PR_URL_RE.test(l)) {
             smartChanged = true;
+            needsRecall = true;
             afterBanner = false;
             continue;
           }
@@ -1271,7 +1293,7 @@ export function foldGitOps(lines, rules, mode = 'smart') {
           const sm = l.match(GIT_STAT_BAR_RE);
           if (sm) {
             const bar = sm[2];
-            const sign = bar.includes('+') && bar.includes('-') ? '(+-)' : bar.includes('+') ? '(+)' : '(-)';
+            const sign = bar.includes('+') && bar.includes('-') ? '+-' : bar.includes('+') ? '+' : '-';
             const compact = `${sm[1]} ${sign}`;
             if (compact.length < l.length) {
               out.push(compact);
@@ -1286,7 +1308,7 @@ export function foldGitOps(lines, rules, mode = 'smart') {
       if (smartChanged) {
         cur = out;
         changed = true;
-        usedSmart = true;
+        if (needsRecall) usedSmart = true;
       }
     }
   }
@@ -1379,16 +1401,72 @@ export function foldSearchResults(lines, rules, ctx = {}) {
     if (lines[i].startsWith('Showing lines ')) return { lines, folded: false };
   }
 
+  const SINGLE_GREP_LINE_RE = /^(\d+(?:,\d+)*)([:-])([ \t]*)(.*)$/;
+  const isTimestampLike = (num, rest) =>
+    num.length <= 2 && /^\d{2}(?::\d{2})?(?:\.\d+)?(?:[\sZ+-]|$)/.test(rest);
+  const matchSingleGrep = (line) => {
+    const m = line.match(SINGLE_GREP_LINE_RE);
+    if (!m) return null;
+    if (isTimestampLike(m[1], m[4])) return null;
+    return m;
+  };
+
   const QUERY_HDR_RE = /^(## Query \d+ \[[a-z]+\] )(.+?)(\s+\(in ([^)]+)\))?$/;
   const hasQueryHdr = lines.some((l) => QUERY_HDR_RE.test(l));
-  const isSearchCmd = Boolean(ctx.cmd && /batch_search|grep|\brg\b/i.test(ctx.cmd));
+  const isSearchCmd = Boolean(ctx.cmd && /batch_search|grep|\brg\b|\bag\b|\back\b/i.test(ctx.cmd));
   if (!hasQueryHdr) {
-    if (!isSearchCmd) return { lines, folded: false };
-    let matchLines = 0;
-    for (let i = 0; i < lines.length && matchLines < 3; i++) {
-      if (/^[ \t]*>?[ \t]*\d+:\s*\S/.test(lines[i])) matchLines++;
+    if (isSearchCmd) {
+      let matchLines = 0;
+      let hasColon = false;
+      for (let i = 0; i < lines.length && (matchLines < 3 || !hasColon); i++) {
+        if (/^[ \t]*>?[ \t]*\d+:\s*\S/.test(lines[i])) {
+          matchLines++;
+          hasColon = true;
+        } else {
+          const sg = matchSingleGrep(lines[i]);
+          if (sg) {
+            matchLines++;
+            if (sg[2] === ':') hasColon = true;
+          }
+        }
+      }
+      if (matchLines < 3 || !hasColon) return { lines, folded: false };
+    } else {
+      if (lines.length < 6) return { lines, folded: false };
+      let nonEmpty = 0;
+      let sgCount = 0;
+      let indentCount = 0;
+      let prevNum = 0;
+      let monotonic = true;
+      const bodySeen = new Set();
+      let dupBodies = 0;
+      for (const l of lines) {
+        if (!l || l === '--') continue;
+        nonEmpty++;
+        const sg = matchSingleGrep(l);
+        if (!sg) continue;
+        sgCount++;
+        const n = sg[1].includes(',') ? Number(sg[1].split(',')[0]) : Number(sg[1]);
+        if (!Number.isFinite(n) || n < 1 || n < prevNum) {
+          monotonic = false;
+          break;
+        }
+        prevNum = n;
+        if (sg[3].length >= 4) indentCount++;
+        if (sg[2] === ':') {
+          if (bodySeen.has(sg[4])) dupBodies++;
+          else bodySeen.add(sg[4]);
+        }
+      }
+      if (
+        !monotonic ||
+        sgCount < 6 ||
+        sgCount < Math.ceil(nonEmpty * 0.75) ||
+        (indentCount < 3 && dupBodies < 2)
+      ) {
+        return { lines, folded: false };
+      }
     }
-    if (matchLines < 3) return { lines, folded: false };
   }
 
   const FILE_HDR_RE = /^(?!\s)(?!\[)(?!##\s)(?!Created At:)(?!Completed At:)(\S+\.[A-Za-z0-9_]{1,12}|\S+[\/\\]\S+)$/;
@@ -1437,7 +1515,33 @@ export function foldSearchResults(lines, rules, ctx = {}) {
         blocks.push({ type: 'file', data: curFile });
       }
     };
-    for (const l of sec.body) {
+    for (let li = 0; li < sec.body.length; li++) {
+      const l = sec.body[li];
+      if (curFile?.singleGrep) {
+        if (l === '--') {
+          curFile.hasContext = true;
+          curFile.entries.push({ kind: 'ellipsis', raw: l });
+          continue;
+        }
+        const sg = matchSingleGrep(l);
+        if (sg) {
+          const sep = sg[2];
+          const code = sg[4];
+          if (sep === '-' || code === '') curFile.hasContext = true;
+          curFile.entries.push({
+            kind: 'code',
+            marker: '',
+            num: sg[1],
+            numInt: sg[1].includes(',') ? NaN : Number(sg[1]),
+            sep,
+            indent: sg[3],
+            code,
+            raw: l
+          });
+          continue;
+        }
+        curFile = null;
+      }
       if (FILE_HDR_RE.test(l)) {
         curFile = { path: l, implicit: false, hasContext: false, entries: [] };
         blocks.push({ type: 'file', data: curFile });
@@ -1470,6 +1574,31 @@ export function foldSearchResults(lines, rules, ctx = {}) {
           });
         } else {
           curFile = null;
+          blocks.push({ type: 'line', data: l });
+        }
+      } else if (sec.header === null && !sec.inPath && matchSingleGrep(l)) {
+        let sgRun = 0;
+        for (let k = li; k < sec.body.length && sgRun < 3; k++) {
+          const sk = sec.body[k];
+          if (sk === '--' || sk === '') continue;
+          if (!matchSingleGrep(sk)) break;
+          sgRun++;
+        }
+        if (sgRun >= 3) {
+          const sg = matchSingleGrep(l);
+          curFile = { path: '', implicit: true, singleGrep: true, hasContext: sg[2] === '-' || sg[4] === '', entries: [] };
+          blocks.push({ type: 'file', data: curFile });
+          curFile.entries.push({
+            kind: 'code',
+            marker: '',
+            num: sg[1],
+            numInt: sg[1].includes(',') ? NaN : Number(sg[1]),
+            sep: sg[2],
+            indent: sg[3],
+            code: sg[4],
+            raw: l
+          });
+        } else {
           blocks.push({ type: 'line', data: l });
         }
       } else {
@@ -1512,6 +1641,7 @@ export function foldSearchResults(lines, rules, ctx = {}) {
     }
 
     // Emit blocks with trimmed/dedented indentation, hoisted imports removed, and dedup
+    const fileBlockCount = blocks.reduce((n, bl) => n + (bl.type === 'file' ? 1 : 0), 0);
     for (const b of blocks) {
       if (b.type === 'line') {
         out.push(b.data);
@@ -1521,7 +1651,12 @@ export function foldSearchResults(lines, rules, ctx = {}) {
         e.kind === 'code' && e.sep === ':' && hoistedImports.has(e.code) && (!b.data.hasContext || e.marker === '>');
       const kept = b.data.entries.filter((e) => !isHoisted(e));
       if (b.data.entries.length > 0 && kept.length === 0) continue;
-      if (!b.data.implicit) out.push(b.data.path);
+      const dupInPath =
+        Boolean(sec.inPath) &&
+        fileBlockCount === 1 &&
+        b.data.path.length >= 28 &&
+        b.data.path.replace(/\\/g, '/') === sec.inPath.replace(/\\/g, '/');
+      if (!b.data.implicit && !dupInPath) out.push(b.data.path);
       if (kept.length === 0) continue;
 
       if (b.data.hasContext) {
@@ -1540,7 +1675,8 @@ export function foldSearchResults(lines, rules, ctx = {}) {
               out.push(`${e.marker}${e.num}: (= see Q${prevQ})`);
             } else {
               if (hitKey && queryIdx) seenHits.set(hitKey, queryIdx);
-              out.push(`${e.marker}${e.num}${e.sep} ${e.code}`);
+              const gap = b.data.singleGrep && e.indent === '' ? '' : ' ';
+              out.push(`${e.marker}${e.num}${e.sep}${gap}${e.code}`);
             }
             return;
           }
@@ -1579,7 +1715,8 @@ export function foldSearchResults(lines, rules, ctx = {}) {
               out.push(`${e.marker}${e.num}${e.sep}`);
             } else {
               const relIndent = stripN > 0 ? e.indent.slice(stripN) : e.indent;
-              out.push(`${e.marker}${e.num}${e.sep} ${relIndent}${e.code}`);
+              const gap = b.data.singleGrep && stripN === 0 && e.indent === '' ? '' : ' ';
+              out.push(`${e.marker}${e.num}${e.sep}${gap}${relIndent}${e.code}`);
             }
           }
         };
@@ -1589,7 +1726,7 @@ export function foldSearchResults(lines, rules, ctx = {}) {
           if (e.kind !== 'code') {
             emitContextRun(run);
             run = [];
-            out.push(e.kind === 'enclosing' ? e.text : '...');
+            out.push(e.kind === 'enclosing' ? e.text : (b.data.singleGrep ? '--' : '...'));
             continue;
           }
           if (
@@ -1628,7 +1765,8 @@ export function foldSearchResults(lines, rules, ctx = {}) {
             out.push(`${e.num}: (= see Q${prevQ})`);
           } else {
             if (hitKey && queryIdx) seenHits.set(hitKey, queryIdx);
-            out.push(`${e.num}${e.sep} ${e.code}`);
+            const gap = b.data.singleGrep && e.indent === '' ? '' : ' ';
+            out.push(`${e.num}${e.sep}${gap}${e.code}`);
           }
         }
       };

@@ -8,18 +8,17 @@ Deterministic, zero-build **tool-output compressor** for AI coding agents (**Ant
 
 ## Why outfold? (vs RTK & tokf)
 
-`rtk` and `tokf` rely on **command-specific filters** (Rust handlers or TOML rules). That works well for known CLIs (`git status`, `cargo test`), but falls back to raw output on everything else — custom scripts, adb/system logs, JSON/CSV dumps, disassembly, and MCP responses — or drops signal when a template is too aggressive.
+`rtk` and `tokf` rely on **command-specific filters** (Rust handlers or TOML/Lua rules). That works well for known CLIs (`git status`, `cargo test`), but leaves arbitrary scripts, adb/system logs, JSON/CSV dumps, disassembly, and MCP responses uncompressed by default — or drops signal when a template is too aggressive.
 
 **`outfold` compresses output by structure, not by command name — and pairs with RTK instead of replacing it:**
 
 | Capability | `outfold` | `rtk` | `tokf` |
 | :--- | :---: | :---: | :---: |
-| Arbitrary CLIs, scripts & raw logs (no per-command templates) | **Yes** | Fallback / raw | Needs TOML filter |
+| Arbitrary CLIs, scripts & raw logs (no per-command templates) | **Yes** | Fallback / raw | TOML / manual generic |
 | MCP tool outputs (safe policy, file-IO immutable) | **Yes** | No | No |
 | Strict reversible `lossless` mode (`richness = 1.0`) | **Yes** | No | No |
-| CI-enforced invariants (determinism, idempotency, buried errors, diff/JSON safety) | **Yes** | Partial | Per-filter |
+| Global invariants (determinism, idempotency, buried errors, diff/JSON safety) | **Yes** | Partial | Determ. + per-filter |
 | Built-in cascade with RTK (auto-bypasses lossy RTK rewrites like `find`/`diff`/`grep`) | **Yes** | — | Manual |
-| Multi-agent out of the box (Antigravity, OpenCode, Pi, Claude Code, DeepSeek Harness, Codex, Hermes Agent, CLI) | **Yes** | Mostly Claude/CLI | Mostly Claude/CLI |
 | Zero-build pure Node.js ESM (no Rust binary / native deps) | **Yes** | Rust binary | Rust binary |
 
 > **Already using RTK?** Keep it. `outfold` runs an optional `rtk → outfold` cascade: RTK handles the commands it compresses cleanly (`git status`, `docker ps`, `kubectl`), while `outfold` takes over commands where RTK drops detail (`find`, `grep`/`rg`, `git diff`, `ls -la`, `cat`, `curl`) and folds everything RTK doesn't cover.
@@ -40,7 +39,7 @@ outfold init --yes                    # install shared runtime + thin delegates 
 outfold run -- cargo test             # run the executable with its arguments
 cat build.log | outfold filter        # filter stdin -> stdout
 outfold stats [--json]                # exact cl100k_base savings, cache & RTK summary
-outfold config limits [--json]        # effective limits and sources for the CLI and six hosts
+outfold config limits [--json]        # effective limits and sources for the CLI and seven hosts
 outfold doctor [--json] [--export [file]]  # verify runtime, hooks, conflicts & export offline diagnostics
 outfold diag [file] [--json] [--no-share]  # export anonymized offline diagnostics (.zip/.json; Android share)
 outfold logs [on|off|status|clear]         # optional local anonymized decision log (off by default)

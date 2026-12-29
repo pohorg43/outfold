@@ -224,7 +224,9 @@ export function createEngine(config = {}, deps = {}) {
       const chars = body.reduce((n, line) => n + line.length + 1, hadTrailingNewline ? 0 : -1);
       const canFold = diff ? allow('diff-budget') && body.length >= 10 : body.length >= 3;
       const over = (extra, cost) => body.length + extra > maxLines || chars + cost > maxChars;
-      if (!needsRawRecall && !(canFold && over(0, 0))) return lines;
+      const needsBudgetFold = canFold && over(0, 0);
+      const savedBeforeFooter = rawText.length - Math.max(0, chars);
+      if (!needsBudgetFold && (!needsRawRecall || savedBeforeFooter < 160)) return lines;
       const label = recallLabel(table, compound);
       if (rawPath) rawLabel = label;
       const note = label ? ` — ${label}` : '';
@@ -434,7 +436,7 @@ export function createEngine(config = {}, deps = {}) {
           rawPath = preBudgetRawPath;
           rawLabel = preBudgetRawLabel;
           let unbudgetedLines = stitched.join('\n').split('\n');
-          if (needsRawRecall) {
+          if (needsRawRecall && rawText.length - unbudgetedLines.join('\n').length >= 160) {
             const label = recallLabel(false, true);
             if (rawPath) rawLabel = label;
             if (label) {
@@ -763,6 +765,9 @@ export function createEngine(config = {}, deps = {}) {
       runSmartFold(allow('test-runners'), foldTestRunners, !isDiff);
       runSmartFold(allow('block-progress'), foldBlockProgress, !isDiff);
       runSmartFold(allow('compiler-diag'), foldCompilerDiagnostics, !isDiff);
+      if (!isDiff && rules.has('compiler-diag') && allow('grep-group')) {
+        lines = foldGrepByFile(lines, rules);
+      }
       runSmartFold(allow('javap-boiler'), foldJavapBoilerplate, !isDiff);
       if (allow('build-progress')) {
         const before = lines;
