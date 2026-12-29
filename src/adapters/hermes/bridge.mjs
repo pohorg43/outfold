@@ -12,9 +12,10 @@
  * Hermes session (~2-5 ms per call after lazy startup) and exits cleanly on stdin EOF.
  */
 
+import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadConfig } from '../../config/loader.mjs';
 import { resolveHome } from '../../config/paths.mjs';
 import { createEngine } from '../../core/engine.mjs';
@@ -151,7 +152,16 @@ async function main() {
   process.stdout.write(JSON.stringify({ text }) + '\n');
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]);
+  } catch {
+    return import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+  }
+}
+
+if (isMainModule()) {
   main().catch(() => {
     try { process.stdout.write('{"text":null}\n'); } catch {}
   });

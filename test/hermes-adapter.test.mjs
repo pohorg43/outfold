@@ -194,6 +194,22 @@ print("HERMES_PY_OK")
       assert.ok(totals.byHost.hermes?.tokenized >= 3);
     }
 
+    // Symlink regression check (mirrors macOS /var -> /private/var path mismatch in ESM main guard)
+    if (process.platform !== 'win32') {
+      const linkDir = path.join(tmp, 'symlink-home');
+      fs.symlinkSync(env.OUTFOLD_HOME, linkDir);
+      const linkedBridge = path.join(linkDir, 'runtime', 'src', 'adapters', 'hermes', 'bridge.mjs');
+      const symRes = spawnSync(process.execPath, [linkedBridge, '--stdio'], {
+        env,
+        input: JSON.stringify({ phase: 'terminal-output', command: 'cargo build', output: rawTerm, exitCode: 0 }) + '\n',
+        encoding: 'utf8',
+        timeout: 15000
+      });
+      assert.equal(symRes.status, 0, symRes.stderr || symRes.stdout);
+      const symParsed = JSON.parse(symRes.stdout.trim());
+      assert.ok(symParsed.text && symParsed.text.includes('more identical lines'), symRes.stdout);
+    }
+
     // Uninstall removes plugin dir and removes outfold from config.yaml while keeping siblings
     cmdUninstall({ hostsFilter: ['hermes'], env });
     assert.equal(fs.existsSync(after.pluginDir), false);

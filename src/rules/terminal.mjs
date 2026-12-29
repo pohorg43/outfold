@@ -191,7 +191,7 @@ export function collapsePaddingOutsideQuotes(line, mode = 'lossless') {
   let seenNonWs = false;
   let i = 0;
 
-  const linePrefix = line.match(/^([ \t]*\d+[:-])/);
+  const linePrefix = line.match(/^([ \t]*>?[ \t]*\d+[:-])/);
   if (linePrefix) {
     out = linePrefix[1];
     i = out.length;

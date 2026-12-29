@@ -269,12 +269,18 @@ function addCommand(state, argv, nested = false) {
 // Inspect command positions only; these words are never used to execute or
 // rewrite the input. RTK and stats still use the raw top-level splitter above.
 function inspectShell(text, parent) {
-  const state = parent || { commands: [], redirect: false, background: false, heredoc: false, hasHeredoc: false };
+  const state = parent || { commands: [], redirect: false, intermediateRedirectOnly: false, background: false, heredoc: false, hasHeredoc: false };
   let argv = [], word = null, quote = '', target = false, pendingHeredocs = [];
+  let seenRedirect = false, cmdRedirect = false, producerAfterRedirect = false;
   function endWord() {
     if (word === null) return;
     if (target) {
-      if (word !== '/dev/null') state.redirect = true;
+      if (word !== '/dev/null') {
+        state.redirect = true;
+        seenRedirect = true;
+        cmdRedirect = true;
+        producerAfterRedirect = false;
+      }
       target = false;
     } else if (argv.length || !/^[A-Za-z_]\w*=/.test(word)) {
       argv.push(word);
@@ -283,11 +289,21 @@ function inspectShell(text, parent) {
   }
   function endCommand() {
     endWord();
-    if (target) state.redirect = true;
-    target = false;
-    if (!argv.length) return;
-    addCommand(state, argv, Boolean(parent));
-    argv = [];
+    if (target) {
+      state.redirect = true;
+      seenRedirect = true;
+      cmdRedirect = true;
+      producerAfterRedirect = false;
+      target = false;
+    }
+    if (argv.length) {
+      addCommand(state, argv, Boolean(parent));
+      if (seenRedirect && !cmdRedirect && !TRIVIAL_BUILTIN_RE.test(program(argv[0]))) {
+        producerAfterRedirect = true;
+      }
+      argv = [];
+    }
+    cmdRedirect = false;
   }
 
   for (let i = 0; i < text.length; i++) {
@@ -360,6 +376,7 @@ function inspectShell(text, parent) {
   }
   endCommand();
   if (pendingHeredocs.length > 0) state.heredoc = true;
+  state.intermediateRedirectOnly = Boolean(state.redirect && producerAfterRedirect);
   return state;
 }
 
@@ -475,10 +492,10 @@ export function hasTopLevelFileRedirect(cmd) {
 }
 
 export function classifyShellCommand(cmd) {
-  const { commands, redirect, background, heredoc } = inspectShell(String(cmd || ''));
+  const { commands, redirect, intermediateRedirectOnly, background, heredoc } = inspectShell(String(cmd || ''));
   if (heredoc) return { wrap: false, reason: 'heredoc' };
   if (commands.some(isWrapper)) return { wrap: false, reason: 'already-wrapped' };
-  if (redirect) return { wrap: false, reason: 'file-redirect' };
+  if (redirect && !intermediateRedirectOnly) return { wrap: false, reason: 'file-redirect' };
   if (commands.some(isLive)) return { wrap: false, reason: 'interactive-or-streaming' };
   if (background || commands.some(([file]) => program(file) === 'nohup')) return { wrap: false, reason: 'background' };
   if (!commands.length) return { wrap: false, reason: 'empty' };

@@ -42,6 +42,68 @@ export function formatRtkProgress(stage) {
   return { message: s || 'Working…', detail: '' };
 }
 
+export function getBudgetSpec(targetId, field, current) {
+  const defaultBudgets = targetId === 'cli'
+    ? DEFAULT_CONFIG.budgets
+    : (DEFAULT_CONFIG.hosts[targetId]?.budgets || DEFAULT_CONFIG.budgets);
+  if (field === 'maxChars') {
+    const presets = [...new Set([4000, 9200, 16000, 24000, 32000, 48000, defaultBudgets.maxChars])].sort((a, b) => a - b);
+    return {
+      prompt: 'Max chars',
+      current,
+      defaultVal: defaultBudgets.maxChars,
+      min: 1000,
+      max: 500000,
+      unit: 'chars',
+      presets
+    };
+  }
+  const presets = [...new Set([100, 220, 300, 400, 600, 1000, defaultBudgets.maxLines])].sort((a, b) => a - b);
+  return {
+    prompt: 'Max lines',
+    current,
+    defaultVal: defaultBudgets.maxLines,
+    min: 20,
+    max: 20000,
+    unit: 'lines',
+    presets
+  };
+}
+
+export function setTargetBudget(cfg, targetId, patch) {
+  const clamp = (v, min, max) => Math.min(max, Math.max(min, Math.trunc(Number(v))));
+  if (targetId === 'cli') {
+    const def = DEFAULT_CONFIG.budgets;
+    if (patch === null) {
+      cfg.budgets = { maxChars: def.maxChars, maxLines: def.maxLines };
+      return cfg.budgets;
+    }
+    cfg.budgets = { maxChars: def.maxChars, maxLines: def.maxLines, ...(cfg.budgets || {}) };
+    if (patch.maxChars !== undefined && Number.isFinite(Number(patch.maxChars))) {
+      cfg.budgets.maxChars = clamp(patch.maxChars, 1000, 500000);
+    }
+    if (patch.maxLines !== undefined && Number.isFinite(Number(patch.maxLines))) {
+      cfg.budgets.maxLines = clamp(patch.maxLines, 20, 20000);
+    }
+    return cfg.budgets;
+  }
+  const def = DEFAULT_CONFIG.hosts[targetId]?.budgets || DEFAULT_CONFIG.budgets;
+  cfg.hosts ||= {};
+  cfg.hosts[targetId] ||= {};
+  if (patch === null) {
+    cfg.hosts[targetId].budgets = { maxChars: def.maxChars, maxLines: def.maxLines };
+    return cfg.hosts[targetId].budgets;
+  }
+  cfg.hosts[targetId].budgets = { maxChars: def.maxChars, maxLines: def.maxLines, ...(cfg.hosts[targetId].budgets || {}) };
+  if (patch.maxChars !== undefined && Number.isFinite(Number(patch.maxChars))) {
+    cfg.hosts[targetId].budgets.maxChars = clamp(patch.maxChars, 1000, 500000);
+  }
+  if (patch.maxLines !== undefined && Number.isFinite(Number(patch.maxLines))) {
+    cfg.hosts[targetId].budgets.maxLines = clamp(patch.maxLines, 20, 20000);
+  }
+  return cfg.hosts[targetId].budgets;
+}
+
 async function pickNumericLimit(tui, headerFn, { prompt, current, defaultVal, min, max, unit = '', presets = [], zeroLabel = '' }) {
   const fmtVal = (v) => (v === 0 && zeroLabel ? `0 (${zeroLabel})` : `${v}${unit ? ` ${unit}` : ''}`);
   const choices = presets.map((v) => ({
@@ -563,7 +625,7 @@ export async function runInteractiveTui(env = process.env) {
           { value: 'mode', label: 'Filter mode', hint: modeHint },
           { value: 'privacy', label: 'Privacy Shield', hint: `${shieldHint} ${S.dim}· secrets & markup${S.reset}` },
           { value: 'categories', label: 'Categories & rules', hint: `${activeCats}/${nonPrivacyCats.length} enabled` },
-          { value: 'mcp_cache', label: 'MCP & Raw cache', hint: cacheHint },
+          { value: 'mcp_cache', label: 'Budgets, MCP & Cache', hint: cacheHint },
           { value: 'rtk', label: 'RTK integration', hint: rtkHint },
           { value: 'stats', label: 'Stats & Doctor', hint: 'cl100k savings & health' },
           { value: 'diag', label: 'Diagnostics & Logs', hint: `${S.dim}log ${S.reset}${cfg.debugLog?.enabled ? BADGE.on : BADGE.off} ${S.dim}· offline .zip${S.reset}` },
@@ -651,10 +713,10 @@ export async function runInteractiveTui(env = process.env) {
             headerFn: renderDashboard,
             prompt: 'Privacy Shield',
             choices: [
-              { value: 'secrets', label: 'Secret redaction (stdout)', hint: `${secretsOn ? `${BADGE.on} · ${BADGE.recommended}` : BADGE.off} ${S.dim}· SHA-safe, skips file tools${S.reset}` },
-              { value: 'cache', label: 'Skip secrets in raw cache', hint: `${cacheSkipOn ? `${BADGE.on} · ${BADGE.recommended}` : BADGE.off} ${S.dim}· never cache secret outputs${S.reset}` },
-              { value: 'creds', label: 'Credential files in grep/rg', hint: `${credOn ? BADGE.on : `${BADGE.off} · ${BADGE.optIn}`} ${S.dim}· .env/.pem/.key matches${S.reset}` },
-              { value: 'inject', label: 'Hidden prompt-injection warn', hint: `${injOn ? BADGE.on : `${BADGE.off} · ${BADGE.optIn}`} ${S.dim}· HTML comments & hidden markup${S.reset}` },
+              { value: 'secrets', toggle: true, label: 'Secret redaction (stdout)', hint: `${secretsOn ? `${BADGE.on} · ${BADGE.recommended}` : BADGE.off} ${S.dim}· SHA-safe, skips file tools${S.reset}` },
+              { value: 'cache', toggle: true, label: 'Skip secrets in raw cache', hint: `${cacheSkipOn ? `${BADGE.on} · ${BADGE.recommended}` : BADGE.off} ${S.dim}· never cache secret outputs${S.reset}` },
+              { value: 'creds', toggle: true, label: 'Credential files in grep/rg', hint: `${credOn ? BADGE.on : `${BADGE.off} · ${BADGE.optIn}`} ${S.dim}· .env/.pem/.key matches${S.reset}` },
+              { value: 'inject', toggle: true, label: 'Hidden prompt-injection warn', hint: `${injOn ? BADGE.on : `${BADGE.off} · ${BADGE.optIn}`} ${S.dim}· HTML comments & hidden markup${S.reset}` },
               { value: '__back__', label: 'Back' }
             ]
           });
@@ -729,22 +791,101 @@ export async function runInteractiveTui(env = process.env) {
           const liveCache = getRawCacheStats(cfg.rawCache, env);
           const rc = cfg.rawCache;
           const ttlLabel = rc.ttlHours === 0 ? '∞' : `${rc.ttlHours}h`;
+          const cliB = cfg.budgets || DEFAULT_CONFIG.budgets;
+          const allTargetIds = ['cli', ...Object.keys(DEFAULT_CONFIG.hosts)];
+          const customBudgetCount = allTargetIds.filter((id) => {
+            const def = id === 'cli' ? DEFAULT_CONFIG.budgets : DEFAULT_CONFIG.hosts[id].budgets;
+            const cur = id === 'cli' ? cliB : (cfg.hosts?.[id]?.budgets || def);
+            return cur.maxChars !== def.maxChars || cur.maxLines !== def.maxLines;
+          }).length;
+          const budgetsHint = customBudgetCount > 0
+            ? `cli ${cliB.maxChars}/${cliB.maxLines} · ${customBudgetCount} custom`
+            : `cli ${cliB.maxChars}/${cliB.maxLines} · per-host presets`;
+          const mcpHint = {
+            safe: `${S.cyanBold}safe${S.reset} · ${BADGE.recommended} ${S.dim}· skip file read/edit tools${S.reset}`,
+            'opt-in': `${S.cyanBold}opt-in${S.reset} · ${BADGE.optIn} ${S.dim}· tools.allow only${S.reset}`,
+            off: `${BADGE.off} ${S.dim}· never filter MCP${S.reset}`
+          }[cfg.mcpPolicy] || cfg.mcpPolicy;
           const sub = await tui.select({
             headerFn: renderDashboard,
-            prompt: 'MCP & Raw cache',
+            prompt: 'Budgets, MCP & Cache',
             choices: [
-              { value: 'mcp:safe', label: 'MCP: safe', hint: `${cfg.mcpPolicy === 'safe' ? `${BADGE.check} · ` : ''}${BADGE.recommended} ${S.dim}· skip file read/edit tools${S.reset}` },
-              { value: 'mcp:opt-in', label: 'MCP: opt-in', hint: `${cfg.mcpPolicy === 'opt-in' ? `${BADGE.check} · ` : ''}${BADGE.optIn} ${S.dim}· tools.allow only${S.reset}` },
-              { value: 'mcp:off', label: 'MCP: off', hint: `${cfg.mcpPolicy === 'off' ? `${BADGE.check} · ` : ''}${BADGE.off} ${S.dim}· never filter MCP${S.reset}` },
-              { value: 'cache:toggle', label: 'Raw cache', hint: `${rc.enabled ? BADGE.on : BADGE.off} ${S.dim}· Zstd recall store${S.reset}` },
+              { value: 'budgets', label: 'Output budgets', hint: budgetsHint },
+              { value: 'mcp:cycle', toggle: true, label: 'MCP policy', hint: mcpHint },
+              { value: 'cache:toggle', toggle: true, label: 'Raw cache', hint: `${rc.enabled ? BADGE.on : BADGE.off} ${S.dim}· Zstd recall store${S.reset}` },
               { value: 'cache:limits', label: 'Raw cache limits', hint: `${rc.maxFiles}f · ${rc.maxMb}MB · ${rc.singleMaxMb}MB/f · ${ttlLabel}` },
               { value: 'cache:clear', label: 'Clear raw cache', hint: `${liveCache.files} files · ${fmtBytes(liveCache.bytes)}` },
               { value: '__back__', label: 'Back' }
             ]
           });
           if (!sub || sub === '__back__') break;
-          if (sub.startsWith('mcp:')) {
-            cfg.mcpPolicy = sub.slice(4);
+          if (sub === 'budgets') {
+            while (true) {
+              const curCli = cfg.budgets || DEFAULT_CONFIG.budgets;
+              const cliCustom = curCli.maxChars !== DEFAULT_CONFIG.budgets.maxChars || curCli.maxLines !== DEFAULT_CONFIG.budgets.maxLines;
+              const targetChoices = [
+                {
+                  value: 'cli',
+                  label: 'Global (CLI)',
+                  hint: `${curCli.maxChars} chars · ${curCli.maxLines} lines · ${cliCustom ? `${S.cyan}custom${S.reset}` : `${S.dim}default${S.reset}`}`
+                },
+                ...report.hosts.map((h) => {
+                  const def = DEFAULT_CONFIG.hosts[h.id]?.budgets || DEFAULT_CONFIG.budgets;
+                  const cur = cfg.hosts?.[h.id]?.budgets || def;
+                  const isCustom = cur.maxChars !== def.maxChars || cur.maxLines !== def.maxLines;
+                  const stateTag = isCustom ? `${S.cyan}custom${S.reset}` : (h.installed ? `${S.mint}active${S.reset}` : `${S.dim}default${S.reset}`);
+                  return {
+                    value: h.id,
+                    label: `${h.label} (${h.id})`,
+                    hint: `${cur.maxChars} chars · ${cur.maxLines} lines · ${stateTag}`
+                  };
+                }),
+                { value: 'reset_all', label: 'Reset all budgets to defaults', hint: 'restore CLI & all host presets' },
+                { value: '__back__', label: 'Back' }
+              ];
+              const targetId = await tui.select({
+                headerFn: renderDashboard,
+                prompt: 'Output Budgets',
+                choices: targetChoices
+              });
+              if (!targetId || targetId === '__back__') break;
+              if (targetId === 'reset_all') {
+                setTargetBudget(cfg, 'cli', null);
+                for (const hid of Object.keys(DEFAULT_CONFIG.hosts)) setTargetBudget(cfg, hid, null);
+                saveGlobalConfig(cfg, { env });
+                continue;
+              }
+              const hostMeta = report.hosts.find((h) => h.id === targetId);
+              const targetLabel = targetId === 'cli' ? 'Global (CLI)' : `${hostMeta?.label || targetId} (${targetId})`;
+              const defB = targetId === 'cli' ? DEFAULT_CONFIG.budgets : (DEFAULT_CONFIG.hosts[targetId]?.budgets || DEFAULT_CONFIG.budgets);
+              while (true) {
+                const curB = targetId === 'cli' ? (cfg.budgets || defB) : (cfg.hosts?.[targetId]?.budgets || defB);
+                const field = await tui.select({
+                  headerFn: renderDashboard,
+                  prompt: `Budget: ${targetLabel}`,
+                  choices: [
+                    { value: 'maxChars', label: 'Max chars', hint: `${curB.maxChars} chars (range 1000..500000, default ${defB.maxChars})` },
+                    { value: 'maxLines', label: 'Max lines', hint: `${curB.maxLines} lines (range 20..20000, default ${defB.maxLines})` },
+                    { value: 'reset', label: 'Reset to default', hint: `${defB.maxChars} chars · ${defB.maxLines} lines` },
+                    { value: '__back__', label: 'Back' }
+                  ]
+                });
+                if (!field || field === '__back__') break;
+                if (field === 'reset') {
+                  setTargetBudget(cfg, targetId, null);
+                  saveGlobalConfig(cfg, { env });
+                  continue;
+                }
+                const nextVal = await pickNumericLimit(tui, renderDashboard, getBudgetSpec(targetId, field, curB[field]));
+                if (nextVal !== null) {
+                  setTargetBudget(cfg, targetId, { [field]: nextVal });
+                  saveGlobalConfig(cfg, { env });
+                }
+              }
+            }
+          } else if (sub === 'mcp:cycle') {
+            const order = ['safe', 'opt-in', 'off'];
+            cfg.mcpPolicy = order[(order.indexOf(cfg.mcpPolicy) + 1) % order.length];
             saveGlobalConfig(cfg, { env });
           } else if (sub === 'cache:toggle') {
             cfg.rawCache.enabled = !cfg.rawCache.enabled;
@@ -807,7 +948,7 @@ export async function runInteractiveTui(env = process.env) {
           choices: [
             { value: 'install:stable', label: `Install / Update RTK v${RTK_COMPATIBLE_MAJOR}.x`, hint: `${BADGE.recommended} ${S.dim}· Apache-2.0${S.reset}` },
             { value: 'install:dev', label: 'Install / Update RTK dev', hint: `${BADGE.dev} ${S.dim}· latest rc${S.reset}` },
-            { value: 'toggle', label: 'RTK rewrite cascade', hint: `${cfg.integrations.rtk.enabled ? BADGE.on : BADGE.off} ${S.dim}· rtk → outfold${S.reset}` },
+            { value: 'toggle', toggle: true, label: 'RTK rewrite cascade', hint: `${cfg.integrations.rtk.enabled ? BADGE.on : BADGE.off} ${S.dim}· rtk → outfold${S.reset}` },
             { value: '__back__', label: 'Back' }
           ]
         });
@@ -905,7 +1046,7 @@ export async function runInteractiveTui(env = process.env) {
             headerFn: renderDashboard,
             prompt: 'Diagnostics & Logs',
             choices: [
-              { value: 'log:toggle', label: 'Detailed decision log', hint: `${dbgOn ? BADGE.on : BADGE.off} ${S.dim}· local anonymized metadata${S.reset}` },
+              { value: 'log:toggle', toggle: true, label: 'Detailed decision log', hint: `${dbgOn ? BADGE.on : BADGE.off} ${S.dim}· local anonymized metadata${S.reset}` },
               { value: 'log:view', label: 'View recent log', hint: `${fmtInt(dbgStats.entries)} entries (${fmtBytes(dbgStats.bytes)})` },
               { value: 'diag:export', label: 'Export diagnostics (.zip)', hint: '100% offline anonymized bundle' },
               { value: 'log:clear', label: 'Clear detailed log', hint: dbgStats.entries ? `${fmtInt(dbgStats.entries)} entries · ${fmtBytes(dbgStats.bytes)}` : 'empty' },

@@ -1,6 +1,6 @@
 /**
  * Fail-open, bounded recent-output fingerprint ring buffer in `state/outfold.db` (`node:sqlite`)
- * for the experimental opt-in `cross-output-dedup` rule.
+ * for the `cross-output-dedup` smart rule.
  */
 
 import crypto from 'node:crypto';

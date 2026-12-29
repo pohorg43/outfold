@@ -341,17 +341,26 @@ test('JSON table and summary previews do not split surrogate pairs', () => {
 
 test('budget previews and query headers never end inside a character or CSI', () => {
   const rows = Array.from({ length: 70 }, (_, i) => `step ${i} ok`);
+  const tailRows = Array.from({ length: 70 }, (_, i) => `step ${70 + i} ok`);
   for (const unit of ['🧪', '\x1b[31m']) {
     const sample = (prefix, cut) => prefix.padEnd(cut - 1, 'x') + unit + 'y'.repeat(65);
+    const dupBlock = [sample('block ', 49), 'detail line one of repeated block payload', 'detail line two of repeated block payload'];
     for (const [lines, rule] of [
-      [[...rows, sample('ERROR: ', 208), ...rows], 'head-tail-fold'],
-      [[...rows, sample('[records ', 56) + ']', '[records second]', ...rows], 'head-tail-fold'],
-      [['## Query 1 [text] ' + sample('', 61), 'foo.txt', ...rows.map((_, i) => `  ${i}:    foo`)], 'search-compact']
+      [[...rows, sample('ERROR: ', 208), ...tailRows], 'head-tail-fold'],
+      [[...rows, sample('[records ', 56) + ']', '[records second]', ...tailRows], 'head-tail-fold'],
+      [['## Query 1 [text] ' + sample('', 61), 'foo.txt', ...rows.map((_, i) => `  ${i}:    foo`)], 'search-compact'],
+      [[...dupBlock, '--- separator ---', ...dupBlock, 'done'], 'repeat-block']
     ]) {
       const { text, rules } = engine.process(lines.join('\n'), { ...keepAnsi, maxLines: 20 });
       assert.ok(rules.includes(rule));
       assert.ok(text.includes('xxxx'));
-      assert.equal(/[\ud800-\udfff\x1b]/u.test(text), false);
+      if (rule === 'repeat-block') {
+        const marker = text.split('\n').find((l) => l.startsWith('[= repeat block above ('));
+        assert.ok(marker);
+        assert.equal(/[\ud800-\udfff\x1b]/u.test(marker), false);
+      } else {
+        assert.equal(/[\ud800-\udfff\x1b]/u.test(text), false);
+      }
     }
   }
 });

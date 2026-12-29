@@ -156,11 +156,22 @@ test('a follower in a live segment prevents capture of the entire shell command'
 
 test('redirect checks cross LF and CRLF but respect quotes, escapes, comments and fd duplication', () => {
   for (const cmd of [
-    'node x > out.txt', 'echo x\nnode x > out.txt', 'node x 2>>err.log\r\ngit status',
-    'echo x\nnode x &> "a b"', 'node x 2>&1\nnode y >|out', 'node x > file 2>&1'
+    'node x > out.txt', 'echo x\nnode x > out.txt',
+    'echo x\nnode x &> "a b"', 'node x 2>&1\nnode y >|out', 'node x > file 2>&1',
+    'git diff > patch.diff && rm -f tmp'
   ]) {
     assert.equal(hasTopLevelFileRedirect(cmd), true, cmd);
     expectReason(cmd, 'file-redirect');
+  }
+  // Intermediate redirects followed by a non-trivial producer wrap safely while staying excluded from RTK.
+  for (const cmd of [
+    'node x 2>>err.log\r\ngit status',
+    `TMPF=$(mktemp) && (unset LD_PRELOAD; su -c 'cat /odm/firmware/tfa98xx.cnt') > "$TMPF" && python3 - "$TMPF" <<'EOF'\nprint(1)\nEOF`,
+    'TMPF=$(mktemp) && cmd1 > "$TMPF" && python3 "$TMPF" && rm -f "$TMPF"'
+  ]) {
+    assert.equal(hasTopLevelFileRedirect(cmd), true, cmd);
+    assert.equal(shouldDelegateToRtk(cmd), false, cmd);
+    expectReason(cmd, 'eligible');
   }
   for (const cmd of [
     'set -e\ncd /tmp\nnpm test', 'echo x\nnode x 2>&1 | head', 'node x 2>&-\ngit status',

@@ -17,7 +17,7 @@ export const CATEGORIES = Object.freeze([
   {
     id: 'paths_dicts',
     tier: 'mixed',
-    rules: ['home-prefix', 'path-prefix', 'path-tree', 'url-prefix', 'sym-dict', 'val-dict', 'csv-dict', 'prefix-group', 'grep-group', 'search-compact', 'diff-hdr', 'group-same-value'],
+    rules: ['home-prefix', 'path-prefix', 'path-tree', 'url-prefix', 'sym-dict', 'val-dict', 'csv-dict', 'prefix-group', 'grep-group', 'search-compact', 'diff-hdr', 'git-ops', 'group-same-value'],
     title: { ru: 'Пути и обратимые словари', en: 'Paths & Dictionaries' },
     desc: {
       ru: '$HOME -> ~, пути $P..$P4, path-tree, URL $U..$U3, символы $S1..$S8, литералы $V1..$V4, CSV/TSV $C1..$C8, prefix-group, grep/diff заголовки (lossless) + сжатие результатов поиска (smart)',
@@ -27,7 +27,7 @@ export const CATEGORIES = Object.freeze([
   {
     id: 'structured_data',
     tier: 'mixed',
-    rules: ['json-compact', 'embedded-json', 'json-table', 'ndjson-table', 'xml-table', 'ascii-table', 'struct-table', 'web-clean'],
+    rules: ['json-compact', 'embedded-json', 'json-bloat', 'json-table', 'ndjson-table', 'xml-table', 'ascii-table', 'struct-table', 'web-clean'],
     title: { ru: 'Структурированные данные и веб', en: 'Structured Data, Tables & Web' },
     desc: {
       ru: 'Компактный JSON, Struct(k=v), CLI-таблицы (kubectl/top/df), Markdown/web очистка (lossless) + JSON/NDJSON/XML/ASCII таблицы в TSV (smart)',
@@ -47,17 +47,17 @@ export const CATEGORIES = Object.freeze([
   {
     id: 'logs_errors',
     tier: 'mixed',
-    rules: ['logcat-hdr', 'iso-log-hdr', 'syslog-hdr', 'access-log-hdr', 'git-log', 'repeat-lines', 'repeat-long-line', 'log-dedup', 'fs-err-fold', 'usage-wall', 'pipe-warn', 'numeric-template', 'cross-output-dedup'],
+    rules: ['logcat-hdr', 'iso-log-hdr', 'syslog-hdr', 'access-log-hdr', 'git-log', 'repeat-lines', 'repeat-long-line', 'repeat-block', 'log-dedup', 'fs-err-fold', 'usage-wall', 'pipe-warn', 'numeric-template', 'cross-output-dedup'],
     title: { ru: 'Логи, дубли и лавины ошибок', en: 'Logs, Duplicates & Errors' },
     desc: {
-      ru: 'Шапки logcat/ISO/CI-табов/syslog/access-log, git-log, повторы строк (lossless) + дедупликация логов, Permission denied и usage-стены (smart)',
-      en: 'logcat/ISO/CI-tab/syslog/access-log headers, git-log & line repeats (lossless) + log dedup, fs error floods & usage walls (smart)'
+      ru: 'Шапки logcat/ISO/CI-табов/syslog/access-log, git-log, повторы строк (lossless) + дедупликация логов/блоков, числовые шаблоны, межвыводная дедупликация, Permission denied и usage-стены (smart)',
+      en: 'logcat/ISO/CI-tab/syslog/access-log headers, git-log & line repeats (lossless) + log/block dedup, numeric templates, cross-output dedup, fs error floods & usage walls (smart)'
     }
   },
   {
     id: 'stacks_processes',
     tier: 'smart',
-    rules: ['tb-vendor', 'ps-self-wrapper', 'ps-collapse', 'jvm-flags'],
+    rules: ['tb-vendor', 'ps-self-wrapper', 'ps-collapse', 'jvm-flags', 'df-mounts'],
     title: { ru: 'Стектрейсы и процессы', en: 'Stack Traces & Processes' },
     desc: {
       ru: 'Свёртка фреймворковых кадров Python/Node/JVM, очистка ps-обёрток, вынесение колонок ps -Af и серий --add-opens',
@@ -125,28 +125,6 @@ export const OPT_IN_RULES = Object.freeze([
     desc: {
       ru: 'До очистки разметки проверяет скрытые HTML-комментарии и display:none на попытки override-инструкций',
       en: 'Pre-strip heuristic warning for instruction-override payloads inside HTML comments or hidden markup'
-    }
-  },
-  {
-    id: 'numeric-template',
-    category: 'logs_errors',
-    tier: 'smart',
-    experimental: true,
-    title: { ru: 'Числовые шаблоны [experimental]', en: 'Numeric templates [experimental]' },
-    desc: {
-      ru: 'Экспериментально (выкл. по умолчанию): сворачивает 5+ подряд идущих однотипных метрик/строк, отличающихся только числами',
-      en: 'Experimental (off by default): folds 5+ consecutive metric/log lines that differ only in numbers'
-    }
-  },
-  {
-    id: 'cross-output-dedup',
-    category: 'logs_errors',
-    tier: 'smart',
-    experimental: true,
-    title: { ru: 'Межвыводная дедупликация [experimental]', en: 'Cross-output dedup [experimental]' },
-    desc: {
-      ru: 'Экспериментально (выкл. по умолчанию): сворачивает повторяющиеся блоки между недавними shell-выводами (TTL 5 мин, не трогает MCP)',
-      en: 'Experimental (off by default): folds repeated blocks across recent shell outputs (5 min TTL, skips MCP)'
     }
   }
 ]);

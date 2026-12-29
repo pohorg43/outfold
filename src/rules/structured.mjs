@@ -662,14 +662,104 @@ function canTabulateJson(parsed, compact) {
   }
 }
 
+const PRIMARY_URL_KEYS = new Set([
+  'url', 'htmlurl', 'weburl', 'cloneurl', 'sshurl', 'giturl', 'httpurltorepo',
+  'sshurltorepo', 'downloadurl', 'browserdownloadurl', 'avatarurl', 'iconurl',
+  'logourl', 'imageurl', 'homepageurl', 'docsurl', 'redirecturl', 'callbackurl',
+  'webhookurl', 'baseurl', 'apiurl', 'endpointurl', 'nexturl', 'prevurl',
+  'previousurl', 'selfurl', 'siteurl', 'sourceurl', 'targeturl', 'repositoryurl',
+  'repourl', 'permalinkurl', 'self', 'href'
+]);
+const API_URL_KEY_RE = /(?:_url|Url|_uri|Uri|_href|Href)$/;
+const HTTP_ORIGIN_RE = /^(https?:\/\/[^/\s?#]+)/i;
+
+/**
+ * SMART (backed by raw recall cache): Vendor-neutral API JSON bloat stripper keeping valid
+ * JSON and all primary fields intact:
+ * - Kubernetes `metadata.managedFields` arrays (CNCF standard)
+ * - Generic HATEOAS/REST `*_url`/`*Url`/`*_uri`/`*_href` link packs (>=4 secondary URL keys
+ *   sharing a dominant `https://host` origin on the same object — works for GitHub, GitHub
+ *   Enterprise, GitLab, Bitbucket, Gitea, Jira, GCP/Azure/AWS, etc.)
+ */
+function stripJsonApiBloat(node, depth = 0, stats = { stripped: 0 }) {
+  if (!node || typeof node !== 'object' || depth > 8) return node;
+  if (Array.isArray(node)) {
+    let anyChanged = false;
+    const mapped = node.map((item) => {
+      const next = stripJsonApiBloat(item, depth + 1, stats);
+      if (next !== item) anyChanged = true;
+      return next;
+    });
+    return anyChanged ? mapped : node;
+  }
+
+  const keys = Object.keys(node);
+  // Structurally detect secondary REST/HATEOAS URL pack (>=4 non-primary URL fields sharing an origin)
+  let bloatKeys = null;
+  if (keys.length >= 6) {
+    const byOrigin = new Map();
+    for (const k of keys) {
+      if (!API_URL_KEY_RE.test(k)) continue;
+      if (PRIMARY_URL_KEYS.has(k.toLowerCase().replace(/[^a-z0-9]/g, ''))) continue;
+      const v = node[k];
+      if (typeof v !== 'string') continue;
+      const om = v.match(HTTP_ORIGIN_RE);
+      if (!om) continue;
+      const origin = om[1].toLowerCase();
+      let list = byOrigin.get(origin);
+      if (!list) {
+        list = [];
+        byOrigin.set(origin, list);
+      }
+      list.push(k);
+    }
+    let domList = null;
+    for (const list of byOrigin.values()) {
+      if (list.length >= 4 && (!domList || list.length > domList.length)) domList = list;
+    }
+    if (domList) {
+      bloatKeys = new Set(domList);
+      if (typeof node.gravatar_id === 'string' && node.gravatar_id === '') bloatKeys.add('gravatar_id');
+      if (typeof node.node_id === 'string' && node.node_id.length >= 8) bloatKeys.add('node_id');
+    }
+  }
+
+  // Detect Kubernetes metadata.managedFields array
+  const hasK8sMeta =
+    Array.isArray(node.managedFields) &&
+    node.managedFields.length >= 1 &&
+    ('name' in node || 'namespace' in node || 'uid' in node || 'resourceVersion' in node);
+
+  let changed = Boolean(bloatKeys || hasK8sMeta);
+  const out = {};
+  for (const k of keys) {
+    if (bloatKeys && bloatKeys.has(k)) {
+      stats.stripped++;
+      continue;
+    }
+    if (hasK8sMeta && k === 'managedFields') {
+      out.managedFields = `[omitted managedFields: ${node.managedFields.length} entries]`;
+      stats.stripped += node.managedFields.length;
+      continue;
+    }
+    const v = node[k];
+    const next = stripJsonApiBloat(v, depth + 1, stats);
+    if (next !== v) changed = true;
+    out[k] = next;
+  }
+  if (bloatKeys) out._omitted_urls = bloatKeys.size;
+  return changed ? out : node;
+}
+
 export function tryCompactJsonBlock(str, mode = 'lossless', allow = () => true, opts = {}) {
   const canTable = mode === 'smart' && allow('json-table');
+  const canBloat = mode === 'smart' && allow('json-bloat');
   const canCompact = allow('json-compact');
-  if (!canTable && !canCompact && !opts.keepOriginal) return null;
+  if (!canTable && !canBloat && !canCompact && !opts.keepOriginal) return null;
   const t = str.trim();
   const isJsonShape = (t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'));
   const hasNewline = t.includes('\n');
-  const eligible = hasNewline ? t.length >= 140 : canTable && t.length >= 240;
+  const eligible = hasNewline ? t.length >= 140 : (canTable || canBloat) && t.length >= 240;
   if (!isJsonShape || (!eligible && !opts.keepOriginal)) return null;
 
   let parsed;
@@ -679,21 +769,42 @@ export function tryCompactJsonBlock(str, mode = 'lossless', allow = () => true, 
     return null;
   }
   const original = opts.keepOriginal ? { text: str, kind: null } : null;
-  if (!eligible || (!canTable && !canCompact)) return original;
+  if (!eligible || (!canTable && !canBloat && !canCompact)) return original;
   const compact = stripJsonWhitespace(t);
-  if (canTable && canTabulateJson(parsed, compact)) {
-    const baseline = compact.length;
-    const table = tryFormatJsonAsTable(parsed, baseline);
-    if (table) return { text: table, kind: 'json-table' };
+
+  // Optional smart API bloat stripping (Kubernetes managedFields / GitHub REST *_url packs)
+  let workParsed = parsed;
+  let workCompact = compact;
+  let bloatStripped = false;
+  if (canBloat && compact.length >= 800 && canTabulateJson(parsed, compact)) {
+    const bloatStats = { stripped: 0 };
+    const cleaned = stripJsonApiBloat(parsed, 0, bloatStats);
+    if (bloatStats.stripped > 0 && cleaned !== parsed) {
+      const cleanedJson = JSON.stringify(cleaned);
+      if (compact.length - cleanedJson.length >= 200 && cleanedJson.length <= compact.length * 0.85) {
+        workParsed = cleaned;
+        workCompact = cleanedJson;
+        bloatStripped = true;
+      }
+    }
+  }
+
+  if (canTable && (bloatStripped || canTabulateJson(parsed, compact))) {
+    const baseline = workCompact.length;
+    const table = tryFormatJsonAsTable(workParsed, baseline);
+    if (table) return { text: table, kind: 'json-table', bloatStripped };
     const budget = Number(opts?.maxChars) || 24000;
     const largeThreshold = Math.max(16000, Math.floor(budget * 0.85));
     if (baseline > largeThreshold) {
-      const folded = tryFoldLargeJson(parsed, baseline);
-      if (folded) return { text: folded, kind: 'json-table' };
-    } else if (baseline >= 1500 && isObjectRecordArray(parsed)) {
-      const rich = formatRichArrayAsTable(parsed, 'JSON array', { generous: true });
-      if (rich && rich.length < baseline * 0.78) return { text: rich, kind: 'json-table' };
+      const folded = tryFoldLargeJson(workParsed, baseline);
+      if (folded) return { text: folded, kind: 'json-table', bloatStripped };
+    } else if (baseline >= 1500 && isObjectRecordArray(workParsed)) {
+      const rich = formatRichArrayAsTable(workParsed, 'JSON array', { generous: true });
+      if (rich && rich.length < baseline * 0.78) return { text: rich, kind: 'json-table', bloatStripped };
     }
+  }
+  if (bloatStripped) {
+    return { text: workCompact, kind: 'json-bloat', bloatStripped: true };
   }
   if (hasNewline && canCompact && compact.length < t.length * 0.94 && t.length - compact.length >= 40) {
     return { text: compact, kind: 'json-compact' };

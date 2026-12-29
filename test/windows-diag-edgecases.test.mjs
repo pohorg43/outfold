@@ -448,3 +448,25 @@ test('v1.11.1 fixes: heredoc bucket, rtk recall body compression, and git progre
   }
 });
 
+test('val-dict BPE guard skips repeated-punctuation divider literals while folding multi-word literals', () => {
+  const engine = createEngine(loadConfig({ env: {} }));
+  const dividerRun = [
+    '3131- echo "=========================================================="',
+    '3132- echo "        OVERRIDIFY COMPREHENSIVE AUDIT REPORT             "',
+    '3133- echo "=========================================================="',
+    '3134- echo "Date / Time   : Mon"',
+    '3140- echo "=========================================================="'
+  ].join('\n') + '\n';
+  const rDiv = engine.process(dividerRun, { cmd: 'grep -n -A 10 report', tool: 'shell' });
+  assert.equal(rDiv.rules.includes('val-dict'), false, `unexpected val-dict: ${rDiv.text}`);
+  assert.ok(countTokensMetrics(dividerRun, rDiv.text).savedTokens >= 0);
+
+  const multiWord = Array.from(
+    { length: 6 },
+    (_, i) => `item_${i}: status="service_temporarily_unavailable_retry_later" code=503`
+  ).join('\n') + '\n';
+  const rMulti = engine.process(multiWord, { cmd: 'python check.py', tool: 'shell' });
+  assert.ok(rMulti.rules.includes('val-dict'), `expected val-dict on repeated multi-word literal: ${rMulti.rules}`);
+  assert.ok(countTokensMetrics(multiWord, rMulti.text).savedTokens > 0);
+});
+

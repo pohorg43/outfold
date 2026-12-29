@@ -250,3 +250,139 @@ export function foldPsProcessRows(lines, rules) {
 
   return { lines: folded ? out : lines, folded };
 }
+
+const DF_HDR_RE =
+  /^Filesystem\s+(?:Type\s+)?(?:Size|1K-blocks|1024-blocks|512-blocks|Blocks)\s+Used\s+Avail(?:able)?\s+(?:Use%|Capacity)\s+.*Mounted on\s*$/;
+const DF_PROTECTED_MOUNT_RE =
+  /^(?:\/|\/data|\/home(?:\/.*)?|\/var|\/usr|\/boot(?:\/.*)?|\/etc|\/opt|\/srv|\/sdcard|\/storage(?:\/emulated(?:\/.*)?)?|\/mnt|\/mnt\/(?:media_rw|pass_through)\/.*|\/media\/.*|\/Volumes\/.*|\/System\/Volumes\/Data)$/;
+const DF_VIRTUAL_FS_RE =
+  /^(?:tmpfs|devtmpfs|overlay|squashfs|udev|none|efivarfs|cgroup2?|proc|sysfs|devpts|fusectl|tracefs|debugfs|bpf|pstore|mqueue|hugetlbfs|binfmt_misc|selinuxfs|configfs|securityfs|autofs|devfs|nsfs|ramfs|map\s+auto_home)$/i;
+const DF_LOOP_DEV_RE = /^\/dev\/(?:block\/)?loop\d+$/;
+const MOUNT_LINE_RE = /^(\S+)\s+on\s+(\S+)\s+type\s+(\S+)\s+\(([^)]*)\)\s*$/;
+
+function formatMountBreakdown(counts) {
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4)
+    .map(([k, v]) => `${v} ${k}`)
+    .join(', ');
+}
+
+function classifyVirtualBucket(fsName, mountPoint, fsType = '') {
+  if (DF_LOOP_DEV_RE.test(fsName) || /^squashfs$/i.test(fsType)) {
+    const seg = mountPoint.match(/^\/[^/\s]+/);
+    return seg ? seg[0] : 'loop';
+  }
+  if (fsType && DF_VIRTUAL_FS_RE.test(fsType)) return fsType.toLowerCase();
+  if (DF_VIRTUAL_FS_RE.test(fsName)) return fsName.toLowerCase();
+  const seg = mountPoint.match(/^\/[^/\s]+/);
+  return seg ? seg[0] : 'virtual';
+}
+
+/**
+ * SMART (perceptually lossless, backed by raw recall cache):
+ * Structurally folds kernel virtual filesystems (`tmpfs`, `overlay`, `squashfs`, `proc`,
+ * `sysfs`, `cgroup*`, etc.) and read-only loop package images (`/dev/loop*` with `Avail=0`
+ * or `ro` mount option) in `df` (>=4 rows) and `mount` (>=6 rows) without OEM path hardcoding.
+ * Always preserves root/user mounts and any writable mount with Use% >= 85%.
+ */
+export function foldVirtualMounts(lines, rules) {
+  if (!lines || lines.length < 6) return { lines, folded: false };
+
+  // Pass A: `df` / `df -h` / `df -hT`
+  const dfHdrIdx = lines.findIndex((l) => DF_HDR_RE.test(l));
+  if (dfHdrIdx !== -1) {
+    const hasTypeCol = /^Filesystem\s+Type\s+/.test(lines[dfHdrIdx]);
+    const out = lines.slice(0, dfHdrIdx + 1);
+    let hidden = 0;
+    let maxUse = 0;
+    const buckets = new Map();
+    const keptBlock = [];
+    let endIdx = dfHdrIdx + 1;
+
+    for (let i = dfHdrIdx + 1; i < lines.length; i++) {
+      const l = lines[i];
+      if (!l.trim() || l.startsWith('[') || l.startsWith('... (')) {
+        endIdx = i;
+        break;
+      }
+      const cols = l.trim().split(/\s+/);
+      const pctIdx = cols.findIndex((c) => /^\d+%$/.test(c));
+      if (cols.length < 6 || pctIdx === -1) {
+        endIdx = i;
+        break;
+      }
+      endIdx = i + 1;
+      const fsName = cols[0];
+      const fsType = hasTypeCol ? cols[1] : '';
+      const availCol = pctIdx > 0 ? cols[pctIdx - 1] : '';
+      const usePct = Number(cols[pctIdx].slice(0, -1));
+      const mountPoint = cols[cols.length - 1];
+
+      const isReadOnlyLoop =
+        /^squashfs$/i.test(fsType) || (DF_LOOP_DEV_RE.test(fsName) && availCol === '0');
+      const isKernelVirtual =
+        DF_VIRTUAL_FS_RE.test(fsName) || (fsType && DF_VIRTUAL_FS_RE.test(fsType));
+      const isProtected =
+        (!isReadOnlyLoop && usePct >= 85) || DF_PROTECTED_MOUNT_RE.test(mountPoint);
+      const isVirtual = !isProtected && (isReadOnlyLoop || isKernelVirtual);
+
+      if (isVirtual) {
+        hidden++;
+        if (!isReadOnlyLoop && usePct > maxUse) maxUse = usePct;
+        const b = classifyVirtualBucket(fsName, mountPoint, fsType);
+        buckets.set(b, (buckets.get(b) || 0) + 1);
+      } else {
+        keptBlock.push(l);
+      }
+    }
+
+    if (hidden >= 4) {
+      out.push(...keptBlock);
+      out.push(`... (${hidden} virtual/system mounts omitted: ${formatMountBreakdown(buckets)}; max Use%=${maxUse}%)`);
+      for (let i = endIdx; i < lines.length; i++) out.push(lines[i]);
+      rules.add('df-mounts');
+      return { lines: out, folded: true };
+    }
+  }
+
+  // Pass B: POSIX `mount` output (`<dev> on <dir> type <fs> (<opts>)`)
+  let mountRows = 0;
+  for (let i = 0; i < lines.length && mountRows < 6; i++) {
+    if (MOUNT_LINE_RE.test(lines[i])) mountRows++;
+  }
+  if (mountRows >= 6) {
+    const out = [];
+    let hidden = 0;
+    const buckets = new Map();
+    let lastMountOutIdx = -1;
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(MOUNT_LINE_RE);
+      if (!m) {
+        out.push(lines[i]);
+        continue;
+      }
+      const [, fsName, mountPoint, fsType, opts] = m;
+      const isProtected = DF_PROTECTED_MOUNT_RE.test(mountPoint);
+      const isRoLoop = DF_LOOP_DEV_RE.test(fsName) && /(?:^|,)ro(?:,|$)/.test(opts);
+      const isVirtual = !isProtected && (DF_VIRTUAL_FS_RE.test(fsType) || isRoLoop);
+      if (isVirtual) {
+        hidden++;
+        const b = classifyVirtualBucket(fsName, mountPoint, fsType);
+        buckets.set(b, (buckets.get(b) || 0) + 1);
+      } else {
+        out.push(lines[i]);
+        lastMountOutIdx = out.length;
+      }
+    }
+    if (hidden >= 6) {
+      const summary = `... (${hidden} virtual/system mounts omitted: ${formatMountBreakdown(buckets)})`;
+      if (lastMountOutIdx >= 0 && lastMountOutIdx <= out.length) out.splice(lastMountOutIdx, 0, summary);
+      else out.push(summary);
+      rules.add('df-mounts');
+      return { lines: out, folded: true };
+    }
+  }
+
+  return { lines, folded: false };
+}

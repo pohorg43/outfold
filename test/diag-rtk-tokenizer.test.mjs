@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import zlib from 'node:zlib';
-import { cmdDebugLog, cmdDiagExport, collectStatsReport, formatDebugLogLines, formatRtkProgress, formatStatsLines } from '../src/cli/commands.mjs';
+import { cmdDebugLog, cmdDiagExport, collectStatsReport, formatDebugLogLines, formatRtkProgress, formatStatsLines, getBudgetSpec, setTargetBudget } from '../src/cli/commands.mjs';
 import {
   anonymizeStatRow,
   createZipBuffer,
@@ -18,7 +18,8 @@ import {
   shareFileOnAndroidAsync
 } from '../src/cli/diag-export.mjs';
 import { stripAnsi, TuiScreen } from '../src/cli/tui.mjs';
-import { loadConfig } from '../src/config/loader.mjs';
+import { loadConfig, saveGlobalConfig } from '../src/config/loader.mjs';
+import { DEFAULT_CONFIG } from '../src/config/schema.mjs';
 import { buildWrappedCommand } from '../src/core/runner.mjs';
 import { countTokensMetrics, MAX_SYNC_TOKENIZER_CHARS, MAX_TOKENIZER_CHARS } from '../src/metrics/tokenizer.mjs';
 import { clearDebugLog, computeOutputShape, getDebugLogStats, readDebugEvents, recordDebugEvent } from '../src/storage/debug-log.mjs';
@@ -365,6 +366,43 @@ test('TUI spinner, number prompt validation, and RTK progress formatting', async
     max: 500
   });
   assert.equal(cancelled, null);
+});
+
+test('Output budget helpers: specs, clamping, per-host isolation, reset, and save/load round-trip', () => {
+  const agyCharSpec = getBudgetSpec('agy', 'maxChars', 9200);
+  assert.equal(agyCharSpec.defaultVal, 9200);
+  assert.equal(agyCharSpec.min, 1000);
+  assert.equal(agyCharSpec.max, 500000);
+  assert.ok(agyCharSpec.presets.includes(9200));
+
+  const cliLineSpec = getBudgetSpec('cli', 'maxLines', 400);
+  assert.equal(cliLineSpec.defaultVal, 400);
+  assert.equal(cliLineSpec.min, 20);
+  assert.equal(cliLineSpec.max, 20000);
+  assert.ok(cliLineSpec.presets.includes(400));
+
+  const cfg = structuredClone(DEFAULT_CONFIG);
+  setTargetBudget(cfg, 'agy', { maxChars: 12000, maxLines: 10 });
+  assert.equal(cfg.hosts.agy.budgets.maxChars, 12000);
+  assert.equal(cfg.hosts.agy.budgets.maxLines, 20);
+  assert.equal(cfg.budgets.maxChars, DEFAULT_CONFIG.budgets.maxChars);
+
+  setTargetBudget(cfg, 'cli', { maxChars: 9999999 });
+  assert.equal(cfg.budgets.maxChars, 500000);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'outfold-budget-tui-'));
+  try {
+    const env = { ...process.env, OUTFOLD_HOME: path.join(tmp, 'home'), OUTFOLD_CONFIG_DIR: path.join(tmp, 'cfg') };
+    saveGlobalConfig(cfg, { env });
+    const loadedAgy = loadConfig({ host: 'agy', env });
+    assert.equal(loadedAgy.budgets.maxChars, 12000);
+    assert.equal(loadedAgy.budgets.maxLines, 20);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  setTargetBudget(cfg, 'agy', null);
+  assert.deepEqual(cfg.hosts.agy.budgets, DEFAULT_CONFIG.hosts.agy.budgets);
 });
 
 test('Optional detailed decision log: off by default, anonymized shape, CLI toggle, and diag ZIP inclusion', () => {

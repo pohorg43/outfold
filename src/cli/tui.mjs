@@ -37,6 +37,20 @@ function formatHint(hint) {
   return text.includes('\x1b[') ? `  ${text}${S.reset}` : `  ${S.dim}${text}${S.reset}`;
 }
 
+/** Column width for labels so hints line up (capped; overlong labels just overflow). */
+function labelColumn(choices) {
+  const cap = Math.floor(termWidth() * 0.45);
+  let w = 0;
+  for (const c of choices) if (c.hint) w = Math.max(w, visibleLen(c.label));
+  return Math.min(w, cap);
+}
+
+function alignLabel(styled, raw, width, hint) {
+  if (!hint) return styled;
+  const pad = width - visibleLen(raw);
+  return pad > 0 ? styled + ' '.repeat(pad) : styled;
+}
+
 export function stripAnsi(str) {
   return String(str || '').replace(ANSI_STRIP_RE, '');
 }
@@ -168,8 +182,13 @@ export class TuiScreen {
     });
   }
 
-  async select({ headerFn, prompt, choices, initialIndex = 0 }) {
-    let idx = Math.max(0, Math.min(initialIndex, choices.length - 1));
+  async select({ headerFn, prompt, choices, initialIndex }) {
+    // Remember cursor per prompt so toggles inside sub-menu loops keep focus.
+    if (!this._lastIdx) this._lastIdx = new Map();
+    const start = initialIndex ?? this._lastIdx.get(prompt) ?? 0;
+    let idx = Math.max(0, Math.min(start, choices.length - 1));
+    const pick = (v) => { this._lastIdx.set(prompt, idx); return v; };
+    const colW = labelColumn(choices);
     while (true) {
       const lines = [headerFn(), '', `${S.cyanBold}?${S.reset} ${S.white}${prompt}${S.reset}`, ''];
       for (let i = 0; i < choices.length; i++) {
@@ -178,7 +197,7 @@ export class TuiScreen {
         const ptr = focused ? `${S.cyanBold}❯${S.reset}` : ' ';
         const lbl = focused ? `${S.cyanBold}${c.label}${S.reset}` : c.label;
         const hint = formatHint(c.hint);
-        lines.push(` ${ptr} ${lbl}${hint}`);
+        lines.push(` ${ptr} ${alignLabel(lbl, c.label, colW, c.hint)}${hint}`);
       }
       this.draw(lines.join('\n'));
       const key = await this.readKey();
@@ -186,13 +205,15 @@ export class TuiScreen {
       if (key === 'escape') return '__back__';
       if (key === 'up') idx = (idx - 1 + choices.length) % choices.length;
       else if (key === 'down') idx = (idx + 1) % choices.length;
-      else if (key === 'enter') return choices[idx].value;
+      else if (key === 'enter') return pick(choices[idx].value);
+      else if (key === 'space' && choices[idx].toggle) return pick(choices[idx].value);
     }
   }
 
   async multiSelect({ headerFn, prompt, choices }) {
     const selected = new Set(choices.filter((c) => c.checked).map((c) => c.value));
     let idx = 0;
+    const colW = labelColumn(choices);
     while (true) {
       const lines = [
         headerFn(),
@@ -208,7 +229,7 @@ export class TuiScreen {
         const box = checked ? `${S.mintBold}●${S.reset}` : `${S.dim}○${S.reset}`;
         const lbl = focused ? `${S.cyanBold}${c.label}${S.reset}` : checked ? `${S.mint}${c.label}${S.reset}` : c.label;
         const hint = formatHint(c.hint);
-        lines.push(` ${ptr} ${box} ${lbl}${hint}`);
+        lines.push(` ${ptr} ${box} ${alignLabel(lbl, c.label, colW, c.hint)}${hint}`);
       }
       this.draw(lines.join('\n'));
       const key = await this.readKey();

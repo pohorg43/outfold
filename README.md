@@ -82,16 +82,16 @@ During normal use, outfold checks up to 64 names at a time for abandoned tempora
 - **100% Offline Runtime:** zero HTTP telemetry; raw output text is never persisted to stats files.
 
 <!-- outfold:categories:start -->
-## Compression Categories (9 Categories · 69 Default + 5 Opt-in)
+## Compression Categories (9 Categories · 75 Default + 3 Opt-in)
 
 | # | Category | Rules | Tier | Coverage |
 | :-: | :--- | :-: | :-: | :--- |
 | 1 | `terminal` | 8+1 | `lossless` + `smart` | ANSI/OSC, \r progress, trailing spaces, dividers, column padding, dot leaders & blank lines (lossless) + ls -l hoisting/compaction (lossless/smart) (+ opt-in `hidden-unicode`) |
-| 2 | `paths_dicts` | 12 | `lossless` + `smart` | $HOME -> ~, $P..$P4 paths, path-tree, $U..$U3 URLs, $S1..$S8 symbols, $V1..$V4 literals, CSV/TSV $C1..$C8, prefix-group, grep/diff headers (lossless) + search result compaction (smart) |
-| 3 | `structured_data` | 8 | `lossless` + `smart` | JSON compaction, Struct(k=v), whitespace CLI tables (kubectl/top/df) & web/Markdown cleanup (lossless) + JSON/NDJSON/XML/ASCII tables to TSV (smart) |
+| 2 | `paths_dicts` | 13 | `lossless` + `smart` | $HOME -> ~, $P..$P4 paths, path-tree, $U..$U3 URLs, $S1..$S8 symbols, $V1..$V4 literals, CSV/TSV $C1..$C8, prefix-group, grep/diff headers (lossless) + search result compaction (smart) |
+| 3 | `structured_data` | 9 | `lossless` + `smart` | JSON compaction, Struct(k=v), whitespace CLI tables (kubectl/top/df) & web/Markdown cleanup (lossless) + JSON/NDJSON/XML/ASCII tables to TSV (smart) |
 | 4 | `builds_tests` | 11 | `smart` | Gradle, Maven, .NET/MSBuild, Docker BuildKit, Vite/Next, pytest/cargo/go/jest, rustc/clippy/gcc/eslint/ruff/tsc, pip/uv/poetry/bun/npm/yarn, apt, winget |
-| 5 | `logs_errors` | 11+2 | `lossless` + `smart` | logcat/ISO/CI-tab/syslog/access-log headers, git-log & line repeats (lossless) + log dedup, fs error floods & usage walls (smart) (+ opt-in experimental `numeric-template`, `cross-output-dedup`) |
-| 6 | `stacks_processes` | 4 | `smart` | Python/Node/JVM vendor frame folding, ps wrapper cleanup, ps -Af column hoisting, and --add-opens bursts |
+| 5 | `logs_errors` | 14 | `lossless` + `smart` | logcat/ISO/CI-tab/syslog/access-log headers, git-log & line repeats (lossless) + log/block dedup, numeric templates, cross-output dedup, fs error floods & usage walls (smart) |
+| 6 | `stacks_processes` | 5 | `smart` | Python/Node/JVM vendor frame folding, ps wrapper cleanup, ps -Af column hoisting, and --add-opens bursts |
 | 7 | `binary_re` | 7 | `lossless` + `smart` | All-00/FF hexdump, ELF64 zeros, <.+0x..>, nop sleds (lossless) + raw disasm opcodes & javap -v (smart) |
 | 8 | `budgets` | 7 | `smart` | Adaptive middle-folding, hybrid baseline novelty anomalies, oversized diff budget (stat + hunks + raw-cache), >4KB single-line/blob trimming, and homogeneous array RLE |
 | 9 | `privacy` | 1+2 | `lossless` + `smart` | Stdout-curated SHA-safe secret redaction (skips file read/edit tools) (+ opt-in `cred-file-redact`, `prompt-injection-warn`) |

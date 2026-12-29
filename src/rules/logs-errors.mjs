@@ -1,6 +1,8 @@
 /**
- * Category: logs_errors (9 log header, repeat & error-flood rules). Pure zero-IO.
+ * Category: logs_errors (log header, repeat, block-dedup & error-flood rules). Pure zero-IO.
  */
+
+import { safePrefixEnd } from './terminal.mjs';
 
 /**
  * STRICT (100% reversible): Hoists repeated `Mon DD hostname` header in Linux `journalctl` / `syslog` blocks.
@@ -510,9 +512,11 @@ export function foldRepeatedLongLines(lines, rules) {
       out[idx] = p.prefix ? `${p.prefix} [${tag}] ${p.key}` : `${p.indent}[${tag}] ${p.key}`;
       continue;
     }
+    const curLabel = p.numbered ? (/^\d+$/.test(p.ref) ? `L${p.ref}` : p.ref) : '';
+    const refLabel = curLabel && curLabel === first.label ? 'above' : first.label;
     const repl = p.prefix
-      ? `${p.prefix} [= same as ${first.label} (${p.key.length}B)]`
-      : `${p.indent}[= same as ${first.label} (${p.key.length}B)]`;
+      ? `${p.prefix} [= same as ${refLabel} (${p.key.length}B)]`
+      : `${p.indent}[= same as ${refLabel} (${p.key.length}B)]`;
     if (repl.length < line.length * 0.5) {
       changed = true;
       out[idx] = repl;
@@ -523,6 +527,117 @@ export function foldRepeatedLongLines(lines, rules) {
 
   if (changed) rules.add('repeat-long-line');
   return out;
+}
+
+const BLOCK_BARRIER_RE =
+  /^(?:Showing lines |\[= repeat block above \(|\[(?:JSON|NDJSON|xml|csv-dict|tsv-dict|prefix \(|import |git-log|access-log|iso-log|logcat|syslog)|## Query \d+ |diff --git |@@ |\|.+\|$)/;
+const BLOCK_NUM_SEARCH_RE = /^[ \t]*>?[ \t]*\d+[:-](?:\s|$)/;
+
+function isBlockEligibleLine(line) {
+  if (!line || !line.trim()) return true; // blank lines allowed strictly inside a block (not at boundaries)
+  if (BLOCK_BARRIER_RE.test(line)) return false;
+  if (BLOCK_NUM_SEARCH_RE.test(line)) return false;
+  // Skip TSV/delimited table rows (>=2 tabs)
+  const t1 = line.indexOf('\t');
+  if (t1 !== -1 && line.indexOf('\t', t1 + 1) !== -1) return false;
+  return true;
+}
+
+/**
+ * SMART (perceptually lossless, backed by raw recall cache):
+ * Deduplicates verbatim repeated multi-line blocks (3..24 lines, >=3 non-empty lines,
+ * >=2 distinct non-empty lines, >=160B) across the same output (e.g. duplicate Gradle
+ * debug+release+daemon test failures, repeated pytest/jest/cargo stack blocks, crash loops).
+ * Always keeps the first occurrence verbatim and replaces subsequent exact copies with a
+ * compact preview reference `[= repeat block above (NL, NB): <preview>]`.
+ */
+export function foldRepeatedBlocks(lines, rules) {
+  const n = lines.length;
+  if (n < 8) return { lines, folded: false };
+  for (let i = 0; i < Math.min(5, n); i++) {
+    if (lines[i].startsWith('Showing lines ')) return { lines, folded: false };
+  }
+
+  const MAX_BLOCK = 24;
+  const MIN_CHARS = 160;
+  const eligible = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    eligible[i] = isBlockEligibleLine(lines[i]) ? 1 : 0;
+  }
+
+  const isNonEmpty = (i) => lines[i].trim().length > 0;
+  const triKey = (i) => `${lines[i]}\0${lines[i + 1]}\0${lines[i + 2]}`;
+
+  const out = [];
+  const emitted = new Uint8Array(n);
+  const firstPosByTri = new Map();
+  let changed = false;
+
+  for (let i = 0; i < n; ) {
+    if (i <= n - 3 && eligible[i] && eligible[i + 1] && eligible[i + 2] && isNonEmpty(i)) {
+      const k3 = triKey(i);
+      const cands = firstPosByTri.get(k3);
+      if (cands) {
+        let bestLen = 0;
+        let bestChars = 0;
+        for (let ci = 0; ci < cands.length; ci++) {
+          const prev = cands[ci];
+          let len = 0;
+          let chars = 0;
+          let nonEmpty = 0;
+          const uniq = new Set();
+          let validLen = 0;
+          let validChars = 0;
+          const maxLen = Math.min(MAX_BLOCK, i - prev, n - i);
+          while (len < maxLen) {
+            const pIdx = prev + len;
+            const cIdx = i + len;
+            if (!emitted[pIdx] || !eligible[cIdx] || lines[pIdx] !== lines[cIdx]) break;
+            const ln = lines[cIdx];
+            chars += ln.length + 1;
+            const tr = ln.trim();
+            if (tr.length > 0) {
+              nonEmpty++;
+              uniq.add(tr);
+              if (len + 1 >= 3 && nonEmpty >= 3 && uniq.size >= 2 && chars >= MIN_CHARS) {
+                validLen = len + 1;
+                validChars = chars;
+              }
+            }
+            len++;
+          }
+          if (validLen > bestLen || (validLen === bestLen && validChars > bestChars)) {
+            bestLen = validLen;
+            bestChars = validChars;
+          }
+        }
+
+        if (bestLen >= 3) {
+          const firstTrim = lines[i].trim();
+          const preview = firstTrim.length > 52 ? `${firstTrim.slice(0, safePrefixEnd(firstTrim, 49)).trimEnd()}…` : firstTrim;
+          const marker = `[= repeat block above (${bestLen}L, ${bestChars}B): ${preview}]`;
+          if (marker.length < bestChars * 0.55) {
+            out.push(marker);
+            changed = true;
+            i += bestLen;
+            continue;
+          }
+        }
+      }
+
+      // Register trigram starting at i (only emitted lines will ever be referenced)
+      const list = firstPosByTri.get(k3);
+      if (!list) firstPosByTri.set(k3, [i]);
+      else if (list.length < 4) list.push(i);
+    }
+
+    emitted[i] = 1;
+    out.push(lines[i]);
+    i++;
+  }
+
+  if (changed) rules.add('repeat-block');
+  return { lines: changed ? out : lines, folded: changed };
 }
 
 export function normalizeLogSignature(line) {
@@ -1063,12 +1178,12 @@ export function foldGitLog(lines, rules, mode = 'smart', sharedIds) {
   return { lines, folded: false, usedSmart: false };
 }
 
-const EXP_NUM_RE = /[+-]?(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
+const EXP_NUM_RE = /(?<![A-Za-z0-9_\/\\])[+-]?(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
 const EXP_SKIP_NUM_LINE_RE =
-  /^(?:\s*\d+(?:,\d+)*[:-]\s|[+-]|\[numeric-template:)|\b(?:ERROR|FATAL|CRITICAL|FAIL|FAILED|Exception|Traceback|panic)\b/i;
+  /^(?:\s*>?\s*\d+(?:,\d+)*[:-](?:\s|$)|[+-]|\[|\s*\.\.\.\s*\(|\s*[0-9a-f]{7,40}\s|\s*[\{\|])|[^\s:]+:\d+:|\bHTTP\/[12](?:\.\d)?"\s+[45]\d\d\b|\b(?:ERROR|FATAL|CRITICAL|SEVERE|WARN|WARNING|FAIL|FAILED|FAILURE|ASSERT|AssertionError|TypeError|SyntaxError|ReferenceError|Exception|Traceback|panic|Timeout|OOM|killed|refused|denied|rejected|mismatch|not ok)\b|(?:ОШИБКА|ФАТАЛЬНО):|✖/i;
 
 function extractNumericTemplateParts(line) {
-  if (!line || line.length < 16 || line.length > 1024 || line.includes('#')) return null;
+  if (!line || line.length < 16 || line.length > 1024 || line.includes('#') || line.includes('\t')) return null;
   if (EXP_SKIP_NUM_LINE_RE.test(line)) return null;
   const fragments = [];
   const values = [];
@@ -1097,15 +1212,103 @@ function extractNumericTemplateParts(line) {
   return { sig: fragments.join('\0'), fragments, values };
 }
 
+function findNumericRunSpikes(run) {
+  const spikes = new Set();
+  if (run.length < 5) return spikes;
+  const nCols = run[0].values.length;
+  for (let col = 0; col < nCols; col++) {
+    const nums = [];
+    let allFinite = true;
+    for (let r = 0; r < run.length; r++) {
+      const raw = run[r].values[col];
+      if (raw.startsWith('0x') || raw.startsWith('0X')) {
+        allFinite = false;
+        break;
+      }
+      const v = Number(raw);
+      if (!Number.isFinite(v)) {
+        allFinite = false;
+        break;
+      }
+      nums.push(v);
+    }
+    if (!allFinite) continue;
+    const sorted = [...nums].sort((a, b) => a - b);
+    const q1 = sorted[Math.floor(sorted.length * 0.25)];
+    const med = sorted[Math.floor(sorted.length * 0.5)];
+    const q3 = sorted[Math.floor(sorted.length * 0.75)];
+    const iqr = q3 - q1;
+    if (q3 <= 0) continue;
+    const thresh = Math.max(med * 3, q3 + Math.max(iqr * 4, 50));
+    const colSpikes = [];
+    for (let r = 0; r < nums.length; r++) {
+      if (nums[r] > thresh) colSpikes.push(r);
+    }
+    if (colSpikes.length > 0 && colSpikes.length <= Math.max(1, Math.floor(run.length * 0.2))) {
+      for (const idx of colSpikes) spikes.add(idx);
+    }
+  }
+  return spikes;
+}
+
 /**
- * EXPERIMENTAL (opt-in, off by default): Folds 5+ consecutive metric/log lines
+ * SMART (default-on, backed by raw recall cache): Folds 5+ consecutive metric/log lines
  * that share an identical non-numeric template and differ only in numbers.
+ * Preserves TSV/JSON/git-log/code/error lines and splits around IQR metric spikes verbatim.
  */
 export function foldNumericTemplates(lines, rules) {
   if (!lines || lines.length < 5) return { lines, folded: false };
+  for (let i = 0; i < Math.min(5, lines.length); i++) {
+    if (lines[i].startsWith('Showing lines ') || lines[i].startsWith('[git-log')) {
+      return { lines, folded: false };
+    }
+  }
+
+  const emitSegment = (segStart, segRun, out) => {
+    if (segRun.length < 5) {
+      for (let k = 0; k < segRun.length; k++) out.push(lines[segStart + k]);
+      return false;
+    }
+    const p0 = segRun[0];
+    const varying = [];
+    for (let col = 0; col < p0.values.length; col++) {
+      const firstVal = p0.values[col];
+      if (segRun.some((r) => r.values[col] !== firstVal)) varying.push(col);
+    }
+    if (varying.length === 0) {
+      for (let k = 0; k < segRun.length; k++) out.push(lines[segStart + k]);
+      return false;
+    }
+    const varySet = new Set(varying);
+    let tpl = p0.fragments[0];
+    for (let col = 0; col < p0.values.length; col++) {
+      tpl += (varySet.has(col) ? '#' : p0.values[col]) + p0.fragments[col + 1];
+    }
+    const block = [
+      `[numeric-template: ${segRun.length} rows | # = varying cols]`,
+      tpl,
+      ...segRun.map((r) => varying.map((col) => r.values[col]).join(' '))
+    ];
+    let origLen = 0;
+    for (let k = 0; k < segRun.length; k++) origLen += lines[segStart + k].length + 1;
+    const newLen = block.reduce((acc, l) => acc + l.length + 1, 0);
+    if (origLen - newLen >= 80 && newLen <= origLen * 0.80) {
+      out.push(...block);
+      return true;
+    }
+    for (let k = 0; k < segRun.length; k++) out.push(lines[segStart + k]);
+    return false;
+  };
+
   const out = [];
   let folded = false;
   for (let i = 0; i < lines.length; ) {
+    // Never touch already-grouped `[prefix (` or `[numeric-template:` blocks
+    if (lines[i].startsWith('[prefix (') || lines[i].startsWith('[numeric-template:')) {
+      out.push(lines[i++]);
+      while (i < lines.length && lines[i].startsWith('  ')) out.push(lines[i++]);
+      continue;
+    }
     const p0 = extractNumericTemplateParts(lines[i]);
     if (!p0) {
       out.push(lines[i++]);
@@ -1120,37 +1323,27 @@ export function foldNumericTemplates(lines, rules) {
       j++;
     }
     if (run.length >= 5) {
-      const varying = [];
-      for (let col = 0; col < p0.values.length; col++) {
-        const firstVal = p0.values[col];
-        if (run.some((r) => r.values[col] !== firstVal)) varying.push(col);
-      }
-      if (varying.length > 0) {
-        const varySet = new Set(varying);
-        let tpl = p0.fragments[0];
-        for (let col = 0; col < p0.values.length; col++) {
-          tpl += (varySet.has(col) ? '#' : p0.values[col]) + p0.fragments[col + 1];
-        }
-        const block = [
-          `[numeric-template: ${run.length} rows | # = varying cols]`,
-          tpl,
-          ...run.map((r) => varying.map((col) => r.values[col]).join(' '))
-        ];
-        let origLen = 0;
-        for (let k = i; k < j; k++) origLen += lines[k].length + 1;
-        const newLen = block.reduce((acc, l) => acc + l.length + 1, 0);
-        if (newLen < origLen * 0.85) {
-          folded = true;
-          rules.add('numeric-template');
-          out.push(...block);
-          i = j;
-          continue;
+      const spikes = findNumericRunSpikes(run);
+      if (spikes.size === 0) {
+        if (emitSegment(i, run, out)) folded = true;
+      } else {
+        let segOff = 0;
+        for (let r = 0; r <= run.length; r++) {
+          if (r === run.length || spikes.has(r)) {
+            if (r > segOff) {
+              if (emitSegment(i + segOff, run.slice(segOff, r), out)) folded = true;
+            }
+            if (r < run.length) out.push(lines[i + r]);
+            segOff = r + 1;
+          }
         }
       }
+    } else {
+      for (let k = i; k < j; k++) out.push(lines[k]);
     }
-    for (let k = i; k < j; k++) out.push(lines[k]);
     i = j;
   }
+  if (folded) rules.add('numeric-template');
   return { lines: folded ? out : lines, folded };
 }
 
@@ -1177,7 +1370,7 @@ export function extractVerbatimHashes(rawText, finalText, hashFn) {
 }
 
 /**
- * EXPERIMENTAL (opt-in, off by default): Folds contiguous blocks (>=6 lines, >=180 chars)
+ * Smart rule (enabled by default): Folds contiguous blocks (>=6 lines, >=180 chars)
  * already shown verbatim in recent shell outputs for the same (host, session, cwd).
  */
 export function foldCrossOutputRepeats(lines, previousEntries, rules, hashFn) {

@@ -7,16 +7,14 @@ import { normalizeConfig } from '../src/config/schema.mjs';
 test('Rule modules, category gating, and ReDoS performance guard', async (t) => {
   const mk = (patch = {}) => createEngine(normalizeConfig({ rawCache: { enabled: false }, ...patch }), { homeDir: '/home/dev' });
 
-  await t.test('registry exposes 9 categories and 69 default + 5 opt-in rules', () => {
+  await t.test('registry exposes 9 categories and 75 default + 3 opt-in rules', () => {
     assert.equal(CATEGORIES.length, 9);
-    assert.equal(DEFAULT_RULE_COUNT, 69);
-    assert.equal(OPT_IN_RULES.length, 5);
+    assert.equal(DEFAULT_RULE_COUNT, 75);
+    assert.equal(OPT_IN_RULES.length, 3);
     assert.deepEqual(
       OPT_IN_RULES.map((r) => r.id),
-      ['hidden-unicode', 'cred-file-redact', 'prompt-injection-warn', 'numeric-template', 'cross-output-dedup']
+      ['hidden-unicode', 'cred-file-redact', 'prompt-injection-warn']
     );
-    assert.equal(OPT_IN_RULES[3].experimental, true);
-    assert.equal(OPT_IN_RULES[4].experimental, true);
   });
 
   await t.test('terminal + opt-in hidden-unicode gating works cleanly', () => {
@@ -556,36 +554,47 @@ test('Rule modules, category gating, and ReDoS performance guard', async (t) => 
     assert.equal(mk({ mode: 'smart' }).process(rW.text, { allowRefold: true }).text, rW.text);
   });
 
-  await t.test('v1.4.0: experimental opt-in numeric-template (off by default, skips code/errors, idempotent)', () => {
+  await t.test('smart numeric-template (on by default, preserves spikes/TSV/git-log/code/errors, disableable, idempotent)', () => {
     const metrics = Array.from(
       { length: 10 },
       (_, i) => `worker=${String(i + 1).padStart(2, '0')} latency_ms=${(14 + i * 0.3).toFixed(1)} ops_sec=${9400 + i * 7}`
     ).join('\n') + '\n';
-    const off = mk({ mode: 'smart' }).process(metrics);
-    assert.ok(!off.rules.includes('numeric-template'));
-
-    const onEng = mk({ mode: 'smart', rules: { enabled: ['numeric-template'] } });
+    const onEng = mk({ mode: 'smart' });
     const on = onEng.process(metrics);
     assert.ok(on.rules.includes('numeric-template'));
     assert.ok(on.text.includes('[numeric-template: 10 rows | # = varying cols]'));
     assert.equal(onEng.process(on.text, { allowRefold: true }).text, on.text);
 
+    // Disableable via rules.disabled
+    const off = mk({ mode: 'smart', rules: { disabled: ['numeric-template'] } }).process(metrics);
+    assert.ok(!off.rules.includes('numeric-template'));
+
+    // Preserves IQR metric spike line verbatim
+    const withSpike = [
+      ...Array.from({ length: 6 }, (_, i) => `svc=api req=${i + 1} latency=${12 + i}ms queue=2`),
+      'svc=api req=7 latency=9850ms queue=2',
+      ...Array.from({ length: 6 }, (_, i) => `svc=api req=${i + 8} latency=${13 + i}ms queue=2`)
+    ].join('\n') + '\n';
+    const rSp = onEng.process(withSpike);
+    assert.ok(rSp.rules.includes('numeric-template'));
+    assert.ok(rSp.text.includes('svc=api req=7 latency=9850ms queue=2'), rSp.text);
+
+    // Skips numbered code, TSV rows, and git-log hex hashes
     const codeLines = Array.from({ length: 8 }, (_, i) => `${10 + i}: const value = ${i * 10};`).join('\n') + '\n';
     assert.ok(!onEng.process(codeLines).rules.includes('numeric-template'));
+    const tsvLines = Array.from({ length: 8 }, (_, i) => `row_${i}\t${100 + i}\t${200 + i}\tok`).join('\n') + '\n';
+    assert.ok(!onEng.process(tsvLines).rules.includes('numeric-template'));
   });
 
-  await t.test('v1.4.0: experimental opt-in cross-output-dedup (off by default, shell-only, skips MCP, protects errors)', () => {
+  await t.test('smart cross-output-dedup (on by default, shell-only, skips MCP, protects errors, disableable)', () => {
     const base = Array.from({ length: 24 }, (_, i) => `service line ${String(i + 1).padStart(2, '0')}: module_${i % 6} status healthy and synchronized`);
     const run1 = [...base, 'ERROR initial warmup timeout on node_2'].join('\n') + '\n';
     const run2 = [...base.slice(0, 22), 'updated line tick=2', 'ERROR second run timeout on node_3'].join('\n') + '\n';
 
-    const off = mk({ mode: 'smart' }).process(run1, { tool: 'shell', recentNs: 't1' });
-    assert.ok(!off.rules.includes('cross-output-dedup'));
-
     const mem = new Map();
     const hashLine = (l) => `h:${l}`;
-    const onEng = createEngine(
-      normalizeConfig({ mode: 'smart', rawCache: { enabled: false }, rules: { enabled: ['cross-output-dedup'] } }),
+    const mkX = (patch = {}) => createEngine(
+      normalizeConfig({ mode: 'smart', rawCache: { enabled: false }, ...patch }),
       {
         homeDir: '/home/dev',
         hashLine,
@@ -597,6 +606,7 @@ test('Rule modules, category gating, and ReDoS performance guard', async (t) => 
         }
       }
     );
+    const onEng = mkX();
     const r1 = onEng.process(run1, { tool: 'shell', recentNs: 'nsA' });
     assert.ok(!r1.rules.includes('cross-output-dedup'));
     const rMcp = onEng.process(run2, { tool: 'mcp_custom_search', recentNs: 'nsA' });
@@ -606,6 +616,9 @@ test('Rule modules, category gating, and ReDoS performance guard', async (t) => 
     assert.ok(r2.text.includes('repeated from recent shell output)'));
     assert.ok(r2.text.includes('ERROR second run timeout on node_3'));
     assert.equal(onEng.process(r2.text, { tool: 'shell', recentNs: 'nsA', allowRefold: true }).text, r2.text);
+
+    const off = mkX({ rules: { disabled: ['cross-output-dedup'] } }).process(run2, { tool: 'shell', recentNs: 'nsA' });
+    assert.ok(!off.rules.includes('cross-output-dedup'));
   });
 
   await t.test('v1.4.0: expanded error/warn patterns catch multi-ecosystem failures without false positives', () => {
@@ -678,5 +691,311 @@ test('Rule modules, category gating, and ReDoS performance guard', async (t) => 
     }).process(log);
     assert.ok(rZero.text.includes('pattern scan: 2 error hits'), rZero.text);
     assert.ok(!rZero.text.includes('! L74:'), rZero.text);
+  });
+
+  await t.test('Priority 1: search-compact enclosing dedent, cross-query block dedup, search XML TSV, and path-prefix file:// + 3x long paths', () => {
+    // 1. enclosing: true (`[method ...]`, `> N:`, empty context line, `...`) preserves relative nesting & dedents cleanly
+    const enclosingSearch = [
+      '## Query 1 [regex] toggleUsbMicFixQuick|usbDacMicFix (in app/src/main/java/com/nlsound/app/ui)',
+      'app/src/main/java/com/nlsound/app/ui/MainViewModel.kt',
+      '  [method toggleUsbMicFixQuick L1138-L1145]',
+      '> 1138:     fun toggleUsbMicFixQuick(summary: String) {',
+      '  1139:         viewModelScope.launch {',
+      '  1140:             val st = _uiState.value',
+      '  1141:',
+      '> 1142:             val target = st.activeConfig.copy(usbDacMicFix = !st.activeConfig.usbDacMicFix)',
+      '  1143:         }',
+      '  1144:     }',
+      '  ...',
+      '',
+      '## Query 2 [regex] usbDacMicFix (in app/src/main/java/com/nlsound/app/ui)',
+      'app/src/main/java/com/nlsound/app/ui/MainViewModel.kt',
+      '  [method toggleUsbMicFixQuick L1138-L1145]',
+      '> 1138:     fun toggleUsbMicFixQuick(summary: String) {',
+      '  1139:         viewModelScope.launch {',
+      '  1140:             val st = _uiState.value',
+      '  1141:',
+      '> 1142:             val target = st.activeConfig.copy(usbDacMicFix = !st.activeConfig.usbDacMicFix)',
+      '  1143:         }',
+      '  1144:     }'
+    ].join('\n') + '\n';
+    const rEnc = mk({ mode: 'smart' }).process(enclosingSearch, { cmd: 'mcp_agy-fast_fast_batch_search' });
+    assert.ok(rEnc.rules.includes('search-compact'), `rules: ${rEnc.rules}`);
+    assert.ok(rEnc.text.includes('[method toggleUsbMicFixQuick L1138-L1145]'));
+    assert.ok(rEnc.text.includes('>1138: fun toggleUsbMicFixQuick(summary: String) {'), rEnc.text);
+    assert.ok(rEnc.text.includes('1139:     viewModelScope.launch {'), rEnc.text);
+    assert.ok(rEnc.text.includes('>1142:         val target = st.activeConfig.copy('), rEnc.text);
+    assert.ok(rEnc.text.includes('L1138-L1144: (= see Q1)'), rEnc.text);
+    assert.equal(
+      mk({ mode: 'smart' }).process(rEnc.text, { cmd: 'mcp_agy-fast_fast_batch_search', allowRefold: true }).text,
+      rEnc.text,
+      'enclosing search-compact must be idempotent'
+    );
+
+    // 2. Numbered XML tag runs in search results fold into reversible TSV and stay idempotent with file header intact
+    const xmlSearch = [
+      '## Query 1 [regex] settings_ (in values-ru/strings.xml)',
+      'values-ru/strings.xml',
+      ...Array.from({ length: 10 }, (_, i) => `  ${400 + i}: <string name="settings_option_${i}">Option label number ${i}</string>`)
+    ].join('\n') + '\n';
+    const rXml = mk({ mode: 'smart' }).process(xmlSearch, { cmd: 'mcp_agy-fast_fast_batch_search' });
+    assert.ok(rXml.rules.includes('search-compact'), `rules: ${rXml.rules}`);
+    assert.ok(rXml.text.includes('values-ru/strings.xml\n[xml <string name="{name}">{text}</string>: 10 rows]'), rXml.text);
+    assert.ok(rXml.text.includes('400\tsettings_option_0\tOption label number 0'), rXml.text);
+    assert.equal(
+      mk({ mode: 'smart' }).process(rXml.text, { cmd: 'mcp_agy-fast_fast_batch_search', allowRefold: true }).text,
+      rXml.text,
+      'search XML TSV must be idempotent'
+    );
+
+    // 3. path-prefix folds `file:///` and `file://~/` URIs (kotlinc/Gradle) while skipping https:// URLs
+    const kotlinErrs = [
+      'e: file:///home/dev/proj/core/root-engine/src/main/kotlin/com/app/core/root/AlphaStore.kt:12:5 Syntax error',
+      'e: file:///home/dev/proj/core/root-engine/src/main/kotlin/com/app/core/root/BetaStore.kt:34:9 Syntax error',
+      'e: file:///home/dev/proj/core/root-engine/src/main/kotlin/com/app/core/root/GammaStore.kt:56:1 Syntax error',
+      'e: file:///home/dev/proj/core/root-engine/src/main/kotlin/com/app/core/root/DeltaStore.kt:78:3 Syntax error',
+      'docs: https://example.com/a/b/c/d/page.html'
+    ].join('\n') + '\n';
+    const rUri = mk({ mode: 'lossless' }).process(kotlinErrs, { homeDir: '/home/dev' });
+    assert.ok(rUri.rules.includes('path-prefix'), `rules: ${rUri.rules}`);
+    assert.ok(rUri.text.includes('$P = file://~/proj/core/root-engine/src/main/kotlin/com/app/core/root'), rUri.text);
+    assert.ok(rUri.text.includes('e: $P/AlphaStore.kt:12:5 Syntax error'), rUri.text);
+    assert.ok(rUri.text.includes('https://example.com/a/b/c/d/page.html'), rUri.text);
+    assert.equal(mk({ mode: 'lossless' }).process(rUri.text, { homeDir: '/home/dev', allowRefold: true }).text, rUri.text);
+
+    // 3b. Windows drive-letter file:///C:/... URIs also fold cleanly
+    const winFileUri = [
+      'e: file:///C:/Users/Dev/workspace/core/src/main/kotlin/Alpha.kt:1:1 err',
+      'e: file:///C:/Users/Dev/workspace/core/src/main/kotlin/Beta.kt:2:1 err',
+      'e: file:///C:/Users/Dev/workspace/core/src/main/kotlin/Gamma.kt:3:1 err',
+      'e: file:///C:/Users/Dev/workspace/core/src/main/kotlin/Delta.kt:4:1 err'
+    ].join('\n') + '\n';
+    const rWinUri = mk({ mode: 'lossless' }).process(winFileUri);
+    assert.ok(rWinUri.rules.includes('path-prefix'), rWinUri.text);
+    assert.ok(rWinUri.text.includes('$P = file:///C:/Users/Dev/workspace/core/src/main/kotlin'), rWinUri.text);
+    assert.ok(rWinUri.text.includes('e: $P/Alpha.kt:1:1 err'), rWinUri.text);
+
+    // 4. path-prefix folds 3x very long paths (>=44 chars) while leaving 3x short paths untouched
+    const threeLong = [
+      'core/audio-engine/src/test/kotlin/com/nlsound/core/audio/AlphaPlannerTest.kt',
+      'core/audio-engine/src/test/kotlin/com/nlsound/core/audio/BetaPlannerTest.kt',
+      'core/audio-engine/src/test/kotlin/com/nlsound/core/audio/GammaPlannerTest.kt',
+      'note: unrelated line to prevent path-tree'
+    ].join('\n') + '\n';
+    const r3Long = mk({ mode: 'lossless' }).process(threeLong);
+    assert.ok(r3Long.rules.includes('path-prefix'), `expected path-prefix on 3x long paths:\n${r3Long.text}`);
+    assert.ok(r3Long.text.includes('$P/AlphaPlannerTest.kt'), r3Long.text);
+
+    const threeShort = [
+      'src/app/ui/pages/a.ts:1: ok',
+      'src/app/ui/pages/b.ts:2: ok',
+      'src/app/ui/pages/c.ts:3: ok'
+    ].join('\n') + '\n';
+    const r3Short = mk({ mode: 'lossless' }).process(threeShort);
+    assert.ok(!r3Short.rules.includes('path-prefix'), `short 3x paths must not fold:\n${r3Short.text}`);
+  });
+
+  await t.test('Priority 2: repeat-block multi-line dedup and repeat-long-line self-ref cosmetic fix', () => {
+    // 1. Multi-line repeated Gradle test failure block (debug + release + daemon log copies)
+    const failBlock = [
+      'MountStrategyFallbackTest > deploy on METAMODULE places OEM files under system and flags unmounted partition FAILED',
+      '    java.lang.AssertionError at MountStrategyFallbackTest.kt:355',
+      '',
+      'MountStrategyFallbackTest > deploy on NOMOUNT_VFS writes skip_mount and uses nm rule add FAILED',
+      '    java.util.NoSuchElementException at MountStrategyFallbackTest.kt:280'
+    ];
+    const gradleFail = [
+      '> Task :core:root-engine:testDebugUnitTest',
+      '',
+      ...failBlock,
+      '',
+      '34 tests completed, 2 failed',
+      '> Task :core:root-engine:testReleaseUnitTest FAILED',
+      '',
+      ...failBlock,
+      '',
+      '----- Last 20 lines from daemon log -----',
+      ...failBlock,
+      '',
+      ...failBlock,
+      'FAILURE: Build failed with an exception.'
+    ].join('\n') + '\n';
+    const rBlk = mk({ mode: 'smart' }).process(gradleFail);
+    assert.ok(rBlk.rules.includes('repeat-block'), `rules: ${rBlk.rules}`);
+    // First occurrence preserved verbatim; 3 duplicates replaced with preview markers
+    assert.equal(rBlk.text.split('AssertionError at MountStrategyFallbackTest.kt:355').length - 1, 1);
+    assert.equal(rBlk.text.split('[= repeat block above (').length - 1, 3, rBlk.text);
+    assert.ok(rBlk.text.includes('FAILURE: Build failed with an exception.'));
+    // Idempotent
+    assert.equal(mk({ mode: 'smart' }).process(rBlk.text, { allowRefold: true }).text, rBlk.text);
+
+    // Must NOT fire in lossless mode or on numbered grep/search lines
+    assert.ok(!mk({ mode: 'lossless' }).process(gradleFail).rules.includes('repeat-block'));
+    const numBlock = [
+      '10: const alpha = computeSomethingVeryLongAndRepeatedForTestingBlockGuard(1);',
+      '11: const beta = computeAnotherVeryLongAndRepeatedStatementForBlockGuard(2);',
+      '12: const gamma = computeThirdVeryLongAndRepeatedStatementForBlockGuard(3);'
+    ];
+    const searchDup = ['fileA.ts', ...numBlock, 'fileB.ts', ...numBlock].join('\n') + '\n';
+    assert.ok(!mk({ mode: 'smart' }).process(searchDup).rules.includes('repeat-block'));
+
+    // 2. repeat-long-line avoids confusing self-reference (`410: [= same as L410]`) when same line num recurs
+    const longPayload = 'A'.repeat(195) + ' detailed description payload';
+    const sameNum = [
+      'fileA.xml',
+      `410: ${longPayload}`,
+      'fileB.xml',
+      `410: ${longPayload}`
+    ].join('\n') + '\n';
+    const rLong = mk({ mode: 'lossless' }).process(sameNum);
+    assert.ok(rLong.rules.includes('repeat-long-line'), `rules: ${rLong.rules}`);
+    assert.ok(rLong.text.includes('410: [= same as above ('), rLong.text);
+    assert.ok(!rLong.text.includes('410: [= same as L410'), rLong.text);
+  });
+
+  await t.test('Priority 3: git-ops compacts git status --short, create/delete mode, git push banners, verbose hints, and --stat bars', () => {
+    // 1. git status --short packing (lossless + smart)
+    const statusShort = [
+      ...Array.from({ length: 10 }, (_, i) => ` M core/root-engine/src/main/kotlin/com/app/File${i}.kt`),
+      ...Array.from({ length: 4 }, (_, i) => `?? core/audio-engine/src/main/kotlin/com/app/New${i}.kt`)
+    ].join('\n') + '\n';
+    const rSt = mk({ mode: 'lossless' }).process(statusShort);
+    assert.ok(rSt.rules.includes('git-ops'), `rules: ${rSt.rules}`);
+    assert.ok(rSt.text.includes('File0.kt, File1.kt'), rSt.text);
+    assert.ok(rSt.text.includes('New0.kt, New1.kt'), rSt.text);
+    assert.equal(mk({ mode: 'lossless' }).process(rSt.text, { allowRefold: true }).text, rSt.text);
+
+    // 2. git push remote PR banner stripped (preserving errors & refs) + create mode packed + --stat bar compacted
+    const pushCommit = [
+      '[feat/demo 661f38c] feat: add unified mount fallback',
+      ' 12 files changed, 420 insertions(+), 15 deletions(-)',
+      ' core/root-engine/src/main/kotlin/com/app/BigFile.kt | 224 ++++++++++++++++++++++',
+      ...Array.from({ length: 6 }, (_, i) => ` create mode 100644 core/root-engine/src/main/kotlin/com/app/Mod${i}.kt`),
+      'remote:',
+      "remote: Create a pull request for 'feat/demo' on GitHub by visiting:",
+      'remote:   https://github.com/org/repo/pull/new/feat/demo',
+      'remote:',
+      'remote: warning: branch protection active',
+      'To https://github.com/org/repo',
+      ' * [new branch] feat/demo -> feat/demo'
+    ].join('\n') + '\n';
+    const rPush = mk({ mode: 'smart' }).process(pushCommit);
+    assert.ok(rPush.rules.includes('git-ops'), `rules: ${rPush.rules}`);
+    assert.ok(!rPush.text.includes('Create a pull request'), rPush.text);
+    assert.ok(!rPush.text.includes('/pull/new/feat/demo'), rPush.text);
+    assert.ok(rPush.text.includes('remote: warning: branch protection active'), rPush.text);
+    assert.ok(rPush.text.includes('* [new branch] feat/demo -> feat/demo'), rPush.text);
+    assert.ok(rPush.text.includes('create 100644'), rPush.text);
+    assert.ok(rPush.text.includes('BigFile.kt | 224 (+)'), rPush.text);
+    assert.equal(mk({ mode: 'smart' }).process(rPush.text, { allowRefold: true }).text, rPush.text);
+
+    // 3. Verbose git status hints stripped in smart mode (preserved in lossless)
+    const verboseSt = [
+      'On branch main',
+      'Changes not staged for commit:',
+      '  (use "git add <file>..." to update what will be committed)',
+      '  (use "git restore <file>..." to discard changes in working directory)',
+      '\tmodified:   src/a.mjs',
+      'no changes added to commit (use "git add" and/or "git commit -a")'
+    ].join('\n') + '\n';
+    const rVSmart = mk({ mode: 'smart' }).process(verboseSt);
+    assert.ok(rVSmart.rules.includes('git-ops'), `rules: ${rVSmart.rules}`);
+    assert.ok(!rVSmart.text.includes('(use "git add'), rVSmart.text);
+    assert.ok(rVSmart.text.includes('modified:'), rVSmart.text);
+    assert.ok(!mk({ mode: 'lossless' }).process(verboseSt).rules.includes('git-ops'));
+  });
+
+  await t.test('Priority 4: df-mounts, json-bloat (K8s managedFields & GitHub API URLs), and val-dict quoted overlap filter', () => {
+    // 1. df -h virtual mounts folded while keeping root, /data, and >=85% full mounts
+    const dfOut = [
+      'Filesystem      Size  Used Avail Use% Mounted on',
+      '/dev/block/dm-0  10G  4.0G  6.0G  40% /',
+      '/dev/block/dm-9 200G  120G   80G  60% /data',
+      'tmpfs           6.0G  5.5G  512M  92% /dev/shm',
+      ...Array.from({ length: 8 }, (_, i) => `/dev/block/loop${i}  24M   24M     0 100% /apex/com.android.mod${i}`),
+      ...Array.from({ length: 4 }, (_, i) => `tmpfs           6.0G  1.0M  6.0G   1% /run/sub${i}`)
+    ].join('\n') + '\n';
+    const rDf = mk({ mode: 'smart' }).process(dfOut);
+    assert.ok(rDf.rules.includes('df-mounts'), `rules: ${rDf.rules}`);
+    assert.ok(rDf.text.includes('/data'), rDf.text);
+    assert.ok(rDf.text.includes('92% /dev/shm'), 'high Use% virtual mount must be preserved');
+    assert.ok(rDf.text.includes('12 virtual/system mounts omitted'), rDf.text);
+    assert.equal(mk({ mode: 'smart' }).process(rDf.text, { allowRefold: true }).text, rDf.text);
+
+    // 2. json-bloat strips K8s managedFields and GitHub API *_url boilerplate while keeping valid JSON & preserveJson untouched
+    const ghObj = {
+      id: 42,
+      number: 7,
+      title: 'Fix audio pipeline',
+      state: 'open',
+      html_url: 'https://github.com/org/repo/pull/7',
+      user: {
+        login: 'dev',
+        id: 1,
+        node_id: 'MDQ6VXNlcjE=',
+        avatar_url: 'https://avatars.githubusercontent.com/u/1',
+        gravatar_id: '',
+        url: 'https://api.github.com/users/dev',
+        html_url: 'https://github.com/dev',
+        followers_url: 'https://api.github.com/users/dev/followers',
+        following_url: 'https://api.github.com/users/dev/following{/other_user}',
+        gists_url: 'https://api.github.com/users/dev/gists{/gist_id}',
+        starred_url: 'https://api.github.com/users/dev/starred{/owner}{/repo}',
+        subscriptions_url: 'https://api.github.com/users/dev/subscriptions',
+        organizations_url: 'https://api.github.com/users/dev/orgs',
+        repos_url: 'https://api.github.com/users/dev/repos',
+        events_url: 'https://api.github.com/users/dev/events{/privacy}',
+        received_events_url: 'https://api.github.com/users/dev/received_events'
+      },
+      metadata: {
+        name: 'audio-svc',
+        namespace: 'prod',
+        managedFields: Array.from({ length: 4 }, (_, i) => ({
+          manager: `controller-${i}`,
+          operation: 'Update',
+          apiVersion: 'v1',
+          fieldsV1: { 'f:spec': { 'f:replicas': {}, 'f:template': { 'f:metadata': { 'f:labels': {} } } } }
+        }))
+      }
+    };
+    const ghRaw = JSON.stringify(ghObj, null, 2) + '\n';
+    const rJson = mk({ mode: 'smart' }).process(ghRaw);
+    assert.ok(rJson.rules.includes('json-bloat'), `rules: ${rJson.rules}`);
+    const parsedOut = JSON.parse(rJson.text);
+    assert.equal(parsedOut.html_url, 'https://github.com/org/repo/pull/7');
+    assert.equal(parsedOut.user.login, 'dev');
+    assert.equal(parsedOut.user.followers_url, undefined);
+    assert.equal(parsedOut.user._omitted_urls, 11);
+    assert.match(parsedOut.metadata.managedFields, /\[omitted managedFields: 4 entries\]/);
+    // Vendor-neutral: also strips custom enterprise / GitLab HATEOAS *_url packs sharing an origin
+    const glObj = {
+      id: 99,
+      title: 'Enterprise MR',
+      web_url: 'https://git.corp.internal/org/app/-/merge_requests/99',
+      notes_url: 'https://git.corp.internal/api/v4/projects/9/merge_requests/99/notes',
+      commits_url: 'https://git.corp.internal/api/v4/projects/9/merge_requests/99/commits',
+      changes_url: 'https://git.corp.internal/api/v4/projects/9/merge_requests/99/changes',
+      pipelines_url: 'https://git.corp.internal/api/v4/projects/9/merge_requests/99/pipelines',
+      approvals_url: 'https://git.corp.internal/api/v4/projects/9/merge_requests/99/approvals',
+      discussions_url: 'https://git.corp.internal/api/v4/projects/9/merge_requests/99/discussions',
+      description: 'Long enough payload body so total JSON exceeds the 800-byte bloat-stripping threshold cleanly.' + ' '.repeat(120)
+    };
+    const rGl = mk({ mode: 'smart' }).process(JSON.stringify(glObj, null, 2) + '\n');
+    assert.ok(rGl.rules.includes('json-bloat'), `expected generic HATEOAS json-bloat:\n${rGl.text}`);
+    const parsedGl = JSON.parse(rGl.text);
+    assert.equal(parsedGl.web_url, glObj.web_url);
+    assert.equal(parsedGl._omitted_urls, 6);
+    // preserveJson (Code Mode) leaves raw JSON intact
+    const rPres = mk({ mode: 'smart' }).process(ghRaw, { preserveJson: true });
+    assert.equal(rPres.text, ghRaw);
+
+    // 3. val-dict skips overlapping quoted substrings
+    const overlap = [
+      ...Array.from({ length: 8 }, (_, i) => `w${i}: msg '. If this is intentional, use ' x`),
+      ...Array.from({ length: 6 }, (_, i) => `w2_${i}: msg ' due to a functional parameter type. If this is intentional, use ' y`)
+    ].join('\n') + '\n';
+    const rVal = mk({ mode: 'lossless' }).process(overlap);
+    assert.ok(rVal.rules.includes('val-dict'));
+    assert.ok(!rVal.text.includes('$V2 ='), `overlapping quoted literal should not create $V2:\n${rVal.text}`);
   });
 });

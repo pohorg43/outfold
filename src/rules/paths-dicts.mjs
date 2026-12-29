@@ -49,6 +49,13 @@ function estimateMinBpeTokens(raw, { quoted = false } = {}) {
       i = j;
       continue;
     }
+    if (s[i + 1] === ch) {
+      let j = i + 2;
+      while (j < s.length && s[j] === ch) j++;
+      tokens += Math.ceil((j - i) / 16);
+      i = j;
+      continue;
+    }
     punct++;
     i++;
   }
@@ -93,27 +100,30 @@ export function foldRepeatedDeepPathPrefix(text, rules, allow = () => true, home
 
   const findBestPrefix = (srcText, tagTok) => {
     const dirCounts = new Map();
-    const pathRe = /(?:^|[\s:'"(,]|file:\/\/)((?:~|\$P|\/[a-zA-Z0-9._-]+|[a-zA-Z0-9._-]+)(?:\/[a-zA-Z0-9._-]+){2,}\/)/g;
+    const pathRe = /(?:^|[\s:'"(,])((?:file:\/\/)?(?:~|\$P|\/[A-Za-z]:|\/[a-zA-Z0-9._-]+|[a-zA-Z0-9._-]+)(?:\/[a-zA-Z0-9._-]+){2,}\/)/g;
     let m;
     while ((m = pathRe.exec(srcText)) !== null) {
       const p = m[1];
       if (p.startsWith('.../') || p.startsWith('...\\')) continue;
       if (p.startsWith('$P2') || p.startsWith('$P3') || p.startsWith('$P4')) continue;
       if (p.startsWith('$P') && p.slice(0, 3) !== '$P/') continue;
-      // Skip network URLs like https://host/a/b/, but DO fold local `file:///path/to/src/` URIs (kotlinc/Gradle)
+      // Skip network URLs like https://host/a/b/, while allowing local `file:///`, `file:///C:/`, and `file://~/` URIs
       const prefixStart = m.index + (m[0].length - p.length);
       if (prefixStart >= 3 && srcText.slice(prefixStart - 3, prefixStart) === '://') {
         const schemeSlice = srcText.slice(Math.max(0, prefixStart - 10), prefixStart).toLowerCase();
-        if (!schemeSlice.endsWith('file')) continue;
+        if (!schemeSlice.endsWith('file://')) continue;
       }
+      const isFileUri = p.startsWith('file://');
       const minLen = p.startsWith('$P/') ? 18 : 22;
+      const minSlashIdx = isFileUri ? (p.slice(7, 10).endsWith(':') ? 10 : 8) : 1;
       let cand = p;
       while (cand.length >= minLen) {
         dirCounts.set(cand, (dirCounts.get(cand) || 0) + 1);
         const prevSlash = cand.lastIndexOf('/', cand.length - 2);
-        if (prevSlash <= 1) break;
+        if (prevSlash <= minSlashIdx) break;
         const parent = cand.slice(0, prevSlash + 1);
-        if ((parent.match(/\//g) || []).length < 3) break;
+        const slashBody = isFileUri ? parent.slice(7) : parent;
+        if ((slashBody.match(/\//g) || []).length < 3) break;
         cand = parent;
       }
     }
@@ -140,13 +150,14 @@ export function foldRepeatedDeepPathPrefix(text, rules, allow = () => true, home
     let bestPrefix = '';
     let bestSavings = 0;
     for (const [prefix, count] of dirCounts.entries()) {
-      if (count >= 4) {
+      const minCount = prefix.length >= 44 ? 3 : 4;
+      if (count >= minCount) {
         const savings = (prefix.length - 3) * count - (prefix.length + 10);
         if (savings <= bestSavings) continue;
         // Require positive estimated BPE token savings so short 3-4 segment paths don't expand cl100k_base.
         const estTok = estimateMinBpeTokens(prefix);
         const tokSavings = (estTok - tagTok) * count - (estTok + tagTok + 4);
-        if (tokSavings < 2) continue;
+        if (tokSavings < (count === 3 ? 3 : 2)) continue;
         bestSavings = savings;
         bestPrefix = prefix;
       }
@@ -513,10 +524,15 @@ export function foldRepeatedLiterals(text, rules) {
   const chosen = [];
   const legends = [];
 
+  const stripQ = (s) => ((s[0] === "'" || s[0] === '"') && s[s.length - 1] === s[0] ? s.slice(1, -1) : s);
   const maxLits = text.length >= 6000 ? 8 : 4;
   for (const item of ranked) {
     if (chosen.length >= maxLits) break;
-    if (chosen.some((c) => c.includes(item.lit) || item.lit.includes(c))) continue;
+    const inner = stripQ(item.lit);
+    if (chosen.some((c) => {
+      const ci = stripQ(c);
+      return c.includes(item.lit) || item.lit.includes(c) || ci.includes(inner) || inner.includes(ci);
+    })) continue;
     const idx = chosen.length + 1;
     const plainTag = `$V${idx}`;
     const bracedTag = `\${V${idx}}`;
@@ -1018,6 +1034,267 @@ export function foldDiffHeaders(lines, rules, allow = () => true) {
   return changed ? out : lines;
 }
 
+const GIT_STATUS_SHORT_RE = /^([ MADRCU?!]{2}) ([^\s].*)$/;
+const GIT_MODE_OP_RE = /^\s*(create|delete) mode (\d{6}) (\S.*)$/;
+const GIT_STAT_BAR_RE = /^(\s*\S[^|]*\|\s+\d+)\s+([+-]{8,})\s*$/;
+const GIT_STAT_SUMMARY_RE = /^\s*\d+\s+files?\s+changed(?:,\s+\d+\s+(?:insertions?\(\+\)|deletions?\(-\)))+/;
+const GIT_STATUS_HINT_RE =
+  /^(?:\s*\(use "git (?:add|restore|reset|rm|checkout|commit|push|pull|switch|merge|rebase)[^"]*"[^)]*\)|no changes added to commit \(use "git add" and\/or "git commit -a"\)|nothing added to commit but untracked files present \(use "git add" to track\))\s*$/;
+const GIT_PUSH_REF_RE =
+  /^(?:To \S+|\s*(?:\* \[new (?:branch|tag)\]|[0-9a-f]{7,}\.\.[0-9a-f]{7,}\s+\S+\s+->\s+\S+|Everything up-to-date))/;
+const GIT_REMOTE_BANNER_RE =
+  /^remote:\s*(?:Create a (?:pull|merge) request for |To create a merge request for |View (?:pull|merge) request for |Visit the (?:pull|merge) request |Pull request for |Resolving deltas:|Counting objects:|Compressing objects:|Enumerating objects:|Total \d+ \(delta \d+\))/i;
+const GIT_REMOTE_PR_URL_RE =
+  /^remote:\s+https?:\/\/\S+\/(?:pull\/new|merge_requests\/new|compare)\/\S+\s*$/i;
+
+function packGroupedGitItems(prefix, names, maxWidth = 104) {
+  const out = [];
+  let cur = `${prefix}${names[0]}`;
+  for (let i = 1; i < names.length; i++) {
+    const next = `${cur}, ${names[i]}`;
+    if (next.length > maxWidth && cur !== prefix) {
+      out.push(cur);
+      cur = `  ${names[i]}`;
+    } else {
+      cur = next;
+    }
+  }
+  out.push(cur);
+  return out;
+}
+
+function splitGitDirBase(p) {
+  const sepIdx = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+  if (sepIdx <= 0) return { dir: '', base: p };
+  return { dir: p.slice(0, sepIdx + 1), base: p.slice(sepIdx + 1) };
+}
+
+/**
+ * MIXED (`lossless` + `smart`):
+ * - Lossless/reversible: packs contiguous `git status --short` runs (>=6) and
+ *   `git commit`/`merge`/`pull` `create/delete mode` runs (>=4) by `(status/op, dir)`.
+ * - Smart: strips `git push` `remote:` PR-banner/progress noise (preserving errors & refs),
+ *   strips `git status` verbose `(use "git ...")` hints, and compacts >=8-char `git --stat` bars.
+ */
+export function foldGitOps(lines, rules, mode = 'smart') {
+  if (!lines || lines.length < 4) return { lines, folded: false, usedSmart: false };
+  for (let i = 0; i < Math.min(5, lines.length); i++) {
+    if (lines[i].startsWith('Showing lines ')) return { lines, folded: false, usedSmart: false };
+  }
+
+  let cur = lines;
+  let changed = false;
+  let usedSmart = false;
+
+  // 1. Reversible grouping of contiguous `git status --short` runs (>=6 lines)
+  {
+    const out = [];
+    let passChanged = false;
+    for (let i = 0; i < cur.length; ) {
+      const m0 = cur[i].match(GIT_STATUS_SHORT_RE);
+      const validShort = (m) => {
+        if (!m) return false;
+        const xy = m[1];
+        const p = m[2].trim();
+        if (xy === '  ' || !p || p.includes('  ') || p.includes(' -> ') || p.includes(': ')) return false;
+        // Require path-like token (slash, extension, or common root filename)
+        return p.includes('/') || p.includes('\\') || /\.[A-Za-z0-9_]{1,12}$/.test(p) || /^[A-Za-z0-9._-]+$/.test(p);
+      };
+      if (!validShort(m0)) {
+        out.push(cur[i++]);
+        continue;
+      }
+      const run = [{ xy: m0[1], path: m0[2].trim(), raw: cur[i] }];
+      let j = i + 1;
+      while (j < cur.length) {
+        const mj = cur[j].match(GIT_STATUS_SHORT_RE);
+        if (!validShort(mj)) break;
+        run.push({ xy: mj[1], path: mj[2].trim(), raw: cur[j] });
+        j++;
+      }
+      if (run.length >= 6) {
+        const groups = new Map();
+        const order = [];
+        let origLen = 0;
+        for (const r of run) {
+          origLen += r.raw.length + 1;
+          const st = r.xy.trim();
+          const { dir, base } = splitGitDirBase(r.path);
+          const key = `${st}\0${dir}`;
+          if (!groups.has(key)) {
+            groups.set(key, { st, dir, raw: r.raw, items: [] });
+            order.push(key);
+          }
+          groups.get(key).items.push(base);
+        }
+        const packed = [];
+        let newLen = 0;
+        for (const k of order) {
+          const g = groups.get(k);
+          if (g.items.length === 1) {
+            packed.push(g.raw);
+            newLen += g.raw.length + 1;
+          } else {
+            const pfx = g.dir ? `${g.st} ${g.dir}: ` : `${g.st}: `;
+            const rows = packGroupedGitItems(pfx, g.items);
+            for (const row of rows) {
+              packed.push(row);
+              newLen += row.length + 1;
+            }
+          }
+        }
+        if (origLen - newLen >= 36 && newLen <= origLen * 0.80) {
+          out.push(...packed);
+          passChanged = true;
+          i = j;
+          continue;
+        }
+      }
+      for (let k = i; k < j; k++) out.push(cur[k]);
+      i = j;
+    }
+    if (passChanged) {
+      cur = out;
+      changed = true;
+    }
+  }
+
+  // 2. Reversible grouping of contiguous `create mode` / `delete mode` runs (>=4 lines)
+  {
+    const out = [];
+    let passChanged = false;
+    for (let i = 0; i < cur.length; ) {
+      const m0 = cur[i].match(GIT_MODE_OP_RE);
+      if (!m0) {
+        out.push(cur[i++]);
+        continue;
+      }
+      const run = [{ op: m0[1], perm: m0[2], path: m0[3].trim(), raw: cur[i] }];
+      let j = i + 1;
+      while (j < cur.length) {
+        const mj = cur[j].match(GIT_MODE_OP_RE);
+        if (!mj) break;
+        run.push({ op: mj[1], perm: mj[2], path: mj[3].trim(), raw: cur[j] });
+        j++;
+      }
+      if (run.length >= 4) {
+        const groups = new Map();
+        const order = [];
+        let origLen = 0;
+        for (const r of run) {
+          origLen += r.raw.length + 1;
+          const { dir, base } = splitGitDirBase(r.path);
+          const key = `${r.op}\0${r.perm}\0${dir}`;
+          if (!groups.has(key)) {
+            groups.set(key, { op: r.op, perm: r.perm, dir, raw: r.raw, items: [] });
+            order.push(key);
+          }
+          groups.get(key).items.push(base);
+        }
+        const packed = [];
+        let newLen = 0;
+        for (const k of order) {
+          const g = groups.get(k);
+          if (g.items.length === 1) {
+            packed.push(g.raw);
+            newLen += g.raw.length + 1;
+          } else {
+            const pfx = g.dir ? `${g.op} ${g.perm} ${g.dir}: ` : `${g.op} ${g.perm}: `;
+            const rows = packGroupedGitItems(pfx, g.items);
+            for (const row of rows) {
+              packed.push(row);
+              newLen += row.length + 1;
+            }
+          }
+        }
+        if (origLen - newLen >= 36 && newLen <= origLen * 0.80) {
+          out.push(...packed);
+          passChanged = true;
+          i = j;
+          continue;
+        }
+      }
+      for (let k = i; k < j; k++) out.push(cur[k]);
+      i = j;
+    }
+    if (passChanged) {
+      cur = out;
+      changed = true;
+    }
+  }
+
+  // 3. Smart passes: git push remote banners, git status verbose hints, git --stat long bars
+  if (mode === 'smart') {
+    const hasPushRef = cur.some((l) => GIT_PUSH_REF_RE.test(l));
+    const hasRemote = hasPushRef && cur.some((l) => l.startsWith('remote:'));
+    const hasVerboseStatus = cur.some(
+      (l) =>
+        /^On branch \S+/.test(l) ||
+        /^HEAD detached at \S+/.test(l) ||
+        /^Changes (?:to be committed|not staged for commit):$/.test(l) ||
+        l === 'Untracked files:'
+    );
+    const hasStatSummary = cur.some((l) => GIT_STAT_SUMMARY_RE.test(l));
+
+    if (hasRemote || hasVerboseStatus || hasStatSummary) {
+      const out = [];
+      let smartChanged = false;
+      let afterBanner = false;
+      for (let i = 0; i < cur.length; i++) {
+        const l = cur[i];
+        if (hasRemote && l.startsWith('remote:')) {
+          if (/^remote:\s*$/.test(l)) {
+            smartChanged = true;
+            continue;
+          }
+          if (GIT_REMOTE_BANNER_RE.test(l)) {
+            smartChanged = true;
+            afterBanner = true;
+            continue;
+          }
+          if (afterBanner && GIT_REMOTE_PR_URL_RE.test(l)) {
+            smartChanged = true;
+            afterBanner = false;
+            continue;
+          }
+          afterBanner = false;
+        } else {
+          afterBanner = false;
+        }
+
+        if (hasVerboseStatus && GIT_STATUS_HINT_RE.test(l)) {
+          smartChanged = true;
+          continue;
+        }
+
+        if (hasStatSummary) {
+          const sm = l.match(GIT_STAT_BAR_RE);
+          if (sm) {
+            const bar = sm[2];
+            const sign = bar.includes('+') && bar.includes('-') ? '(+-)' : bar.includes('+') ? '(+)' : '(-)';
+            const compact = `${sm[1]} ${sign}`;
+            if (compact.length < l.length) {
+              out.push(compact);
+              smartChanged = true;
+              continue;
+            }
+          }
+        }
+
+        out.push(l);
+      }
+      if (smartChanged) {
+        cur = out;
+        changed = true;
+        usedSmart = true;
+      }
+    }
+  }
+
+  if (changed) rules.add('git-ops');
+  return { lines: cur, folded: changed, usedSmart };
+}
+
 /**
  * SMART: Compacts search outputs (`fast_batch_search`, `grep`, `rg`):
  *  - Shortens long echoed query regexes in `## Query N [type] <pat>` headers (>100 chars)
@@ -1025,6 +1302,76 @@ export function foldDiffHeaders(lines, rules, allow = () => true) {
  *  - Hoists duplicate `import ...` match lines within each query block and prunes emptied file headers
  *  - Merges identical match bodies within the same file block (`312,317,330: HardwareBentoTile(`)
  */
+const SEARCH_XML_LINE_RE = /^<([A-Za-z_][\w:.-]*)((?:\s+[A-Za-z_][\w:.-]*="[^"\t\r\n]*")*)\s*(?:>([^<\t\r\n]*)<\/\1>|(\/>))$/;
+const SEARCH_XML_ATTR_RE = /\s+([A-Za-z_][\w:.-]*)="([^"\t\r\n]*)"/g;
+
+function parseSearchXmlEntry(entry) {
+  if (entry.sep !== ':' || !entry.code.startsWith('<')) return null;
+  const m = entry.code.match(SEARCH_XML_LINE_RE);
+  if (!m) return null;
+  const tag = m[1];
+  const attrStr = m[2] || '';
+  const selfClosing = Boolean(m[4]);
+  const text = selfClosing ? null : m[3];
+  const attrNames = [];
+  const attrVals = [];
+  SEARCH_XML_ATTR_RE.lastIndex = 0;
+  let am;
+  while ((am = SEARCH_XML_ATTR_RE.exec(attrStr)) !== null) {
+    attrNames.push(am[1]);
+    attrVals.push(am[2]);
+  }
+  if (attrNames.length === 0 && selfClosing) return null;
+  const sig = `${tag}|${attrNames.join(',')}|${selfClosing ? '1' : '0'}`;
+  return { tag, attrNames, attrVals, text, selfClosing, sig };
+}
+
+function emitWithSearchXmlRuns(entries, out, emitSingle) {
+  for (let i = 0; i < entries.length; ) {
+    const first = parseSearchXmlEntry(entries[i]);
+    if (!first) {
+      emitSingle(entries[i]);
+      i++;
+      continue;
+    }
+    const parsedRun = [first];
+    let j = i + 1;
+    while (j < entries.length) {
+      const next = parseSearchXmlEntry(entries[j]);
+      if (!next || next.sig !== first.sig) break;
+      parsedRun.push(next);
+      j++;
+    }
+    if (parsedRun.length >= 6) {
+      const cols = ['L', ...first.attrNames, ...(first.selfClosing ? [] : ['text'])];
+      const attrTpl = first.attrNames.map((n) => ` ${n}="{${n}}"`).join('');
+      const tpl = first.selfClosing
+        ? `<${first.tag}${attrTpl}/>`
+        : `<${first.tag}${attrTpl}>{text}</${first.tag}>`;
+      const hdr = `[xml ${tpl}: ${parsedRun.length} rows]`;
+      const colHdr = cols.join('\t');
+      const rows = [];
+      let origLen = 0;
+      let newLen = hdr.length + 1 + colHdr.length + 1;
+      for (let k = 0; k < parsedRun.length; k++) {
+        const e = entries[i + k];
+        const p = parsedRun[k];
+        origLen += e.num.length + 2 + e.code.length + 1;
+        const row = [e.num, ...p.attrVals, ...(p.selfClosing ? [] : [p.text])].join('\t');
+        rows.push(row);
+        newLen += row.length + 1;
+      }
+      if (origLen - newLen >= 120 && newLen <= origLen * 0.85) {
+        out.push(hdr, colHdr, ...rows);
+        i = j;
+        continue;
+      }
+    }
+    for (let k = i; k < j; k++) emitSingle(entries[k]);
+    i = j;
+  }
+}
+
 export function foldSearchResults(lines, rules, ctx = {}) {
   if (!lines || lines.length < 3) return { lines, folded: false };
   // Never touch `read_file` outputs
@@ -1032,26 +1379,29 @@ export function foldSearchResults(lines, rules, ctx = {}) {
     if (lines[i].startsWith('Showing lines ')) return { lines, folded: false };
   }
 
-  const QUERY_HDR_RE = /^(## Query \d+ \[[a-z]+\] )(.+?)(\s+\(in [^)]+\))?$/;
+  const QUERY_HDR_RE = /^(## Query \d+ \[[a-z]+\] )(.+?)(\s+\(in ([^)]+)\))?$/;
   const hasQueryHdr = lines.some((l) => QUERY_HDR_RE.test(l));
   const isSearchCmd = Boolean(ctx.cmd && /batch_search|grep|\brg\b/i.test(ctx.cmd));
   if (!hasQueryHdr) {
     if (!isSearchCmd) return { lines, folded: false };
     let matchLines = 0;
     for (let i = 0; i < lines.length && matchLines < 3; i++) {
-      if (/^[ \t]+\d+:\s*\S/.test(lines[i])) matchLines++;
+      if (/^[ \t]*>?[ \t]*\d+:\s*\S/.test(lines[i])) matchLines++;
     }
     if (matchLines < 3) return { lines, folded: false };
   }
 
-  const FILE_HDR_RE = /^(?!\s)(?!\[)(?!##\s)(?!Created At:)(?!Completed At:)(\S+\.[A-Za-z0-9_]{1,12}|\S+\/\S+)$/;
-  const MATCH_LINE_RE = /^([ \t]*)(\d+(?:,\d+)*)([:-])([ \t]*)(\S.*)$/;
+  const FILE_HDR_RE = /^(?!\s)(?!\[)(?!##\s)(?!Created At:)(?!Completed At:)(\S+\.[A-Za-z0-9_]{1,12}|\S+[\/\\]\S+)$/;
+  const ENCLOSING_HDR_RE =
+    /^[ \t]*\[(?:(?:function|method|class|struct|enum|interface|trait|impl|module|object|namespace|type|def|fn|func|constructor|property|component|hook|section|block|rule|target|macro|protocol|extension|companion|record|union|typedef)\s+[^\]]+|[A-Za-z][\w-]*\s+[^\]]+\s+L\d+(?:-L?\d+)?)\]$/i;
+  const ELLIPSIS_RE = /^[ \t]*\.\.\.$/;
+  const MATCH_LINE_RE = /^([ \t]*)(>)?([ \t]*)(\d+(?:,\d+)*)([:-])([ \t]*)(.*)$/;
   let rawChars = 0;
   for (const l of lines) rawChars += l.length + 1;
 
   // Split into sections: preamble + one section per `## Query` (or single section if no query headers)
   const sections = [];
-  let cur = { header: null, body: [] };
+  let cur = { header: null, inPath: null, body: [] };
   for (const l of lines) {
     if (QUERY_HDR_RE.test(l)) {
       if (cur.header !== null || cur.body.length) sections.push(cur);
@@ -1060,7 +1410,8 @@ export function foldSearchResults(lines, rules, ctx = {}) {
       if (qm && l.length > 100 && qm[2].length > 64 && !qm[2].endsWith('…')) {
         hdr = `${qm[1]}${qm[2].slice(0, safePrefixEnd(qm[2], 61)).trimEnd()}…${qm[3] || ''}`;
       }
-      cur = { header: hdr, body: [] };
+      const inPath = qm && qm[4] && /\.[A-Za-z0-9_]{1,12}$/.test(qm[4].trim()) ? qm[4].trim() : null;
+      cur = { header: hdr, inPath, body: [] };
     } else {
       cur.body.push(l);
     }
@@ -1069,6 +1420,7 @@ export function foldSearchResults(lines, rules, ctx = {}) {
 
   const out = [];
   const seenHits = new Map();
+  const seenBlocks = new Map();
   let queryIdx = 0;
   for (const sec of sections) {
     if (sec.header !== null) {
@@ -1079,13 +1431,47 @@ export function foldSearchResults(lines, rules, ctx = {}) {
     // Group body into file blocks + loose lines
     const blocks = [];
     let curFile = null;
+    const ensureImplicitFile = () => {
+      if (!curFile && sec.inPath) {
+        curFile = { path: sec.inPath, implicit: true, hasContext: false, entries: [] };
+        blocks.push({ type: 'file', data: curFile });
+      }
+    };
     for (const l of sec.body) {
       if (FILE_HDR_RE.test(l)) {
-        curFile = { path: l, entries: [] };
+        curFile = { path: l, implicit: false, hasContext: false, entries: [] };
         blocks.push({ type: 'file', data: curFile });
-      } else if (curFile && MATCH_LINE_RE.test(l)) {
+      } else if ((curFile || sec.inPath) && ENCLOSING_HDR_RE.test(l)) {
+        ensureImplicitFile();
+        curFile.hasContext = true;
+        curFile.entries.push({ kind: 'enclosing', text: l.trim(), raw: l });
+      } else if (curFile && ELLIPSIS_RE.test(l)) {
+        curFile.hasContext = true;
+        curFile.entries.push({ kind: 'ellipsis', raw: l });
+      } else if (curFile || sec.inPath) {
         const m = l.match(MATCH_LINE_RE);
-        curFile.entries.push({ num: m[2], sep: m[3], code: m[5], raw: l });
+        if (m && (m[6].length > 0 || m[7] === '') && (m[1].length > 0 || Boolean(m[2]) || curFile !== null)) {
+          ensureImplicitFile();
+          const marker = m[2] || '';
+          const sep = m[5];
+          const code = m[7];
+          const rawLead = m[6];
+          const codeIndent = rawLead.length > 0 ? rawLead.slice(1) : '';
+          if (marker || sep === '-' || code === '') curFile.hasContext = true;
+          curFile.entries.push({
+            kind: 'code',
+            marker,
+            num: m[4],
+            numInt: m[4].includes(',') ? NaN : Number(m[4]),
+            sep,
+            indent: codeIndent,
+            code,
+            raw: l
+          });
+        } else {
+          curFile = null;
+          blocks.push({ type: 'line', data: l });
+        }
       } else {
         curFile = null;
         blocks.push({ type: 'line', data: l });
@@ -1101,7 +1487,7 @@ export function foldSearchResults(lines, rules, ctx = {}) {
       const bn = p.split('/').pop();
       basenames.set(bn, (basenames.get(bn) || 0) + 1);
       for (const e of b.data.entries) {
-        if (e.sep === ':' && e.code.startsWith('import ')) {
+        if (e.kind === 'code' && e.sep === ':' && e.code.startsWith('import ') && (!b.data.hasContext || e.marker === '>')) {
           const list = importMap.get(e.code) || [];
           list.push({ path: p, num: e.num });
           importMap.set(e.code, list);
@@ -1125,17 +1511,101 @@ export function foldSearchResults(lines, rules, ctx = {}) {
       }
     }
 
-    // Emit blocks with trimmed indentation, hoisted imports removed, and same-file duplicate hits merged
+    // Emit blocks with trimmed/dedented indentation, hoisted imports removed, and dedup
     for (const b of blocks) {
       if (b.type === 'line') {
         out.push(b.data);
         continue;
       }
-      const kept = b.data.entries.filter((e) => !(e.sep === ':' && hoistedImports.has(e.code)));
+      const isHoisted = (e) =>
+        e.kind === 'code' && e.sep === ':' && hoistedImports.has(e.code) && (!b.data.hasContext || e.marker === '>');
+      const kept = b.data.entries.filter((e) => !isHoisted(e));
+      if (b.data.entries.length > 0 && kept.length === 0) continue;
+      if (!b.data.implicit) out.push(b.data.path);
       if (kept.length === 0) continue;
-      out.push(b.data.path);
 
-      // Merge identical `:` match bodies within the same file block
+      if (b.data.hasContext) {
+        // Context / enclosing mode: split into contiguous runs, dedent each multi-line run preserving relative nesting
+        const emitContextRun = (run) => {
+          if (run.length === 0) return;
+          if (run.length === 1) {
+            const e = run[0];
+            if (e.code === '') {
+              out.push(`${e.marker}${e.num}${e.sep}`);
+              return;
+            }
+            const hitKey = hasQueryHdr && e.sep === ':' && e.code.length >= 44 ? `${b.data.path}\0${e.num}\0${e.code}` : '';
+            const prevQ = hitKey ? seenHits.get(hitKey) : 0;
+            if (prevQ && prevQ !== queryIdx) {
+              out.push(`${e.marker}${e.num}: (= see Q${prevQ})`);
+            } else {
+              if (hitKey && queryIdx) seenHits.set(hitKey, queryIdx);
+              out.push(`${e.marker}${e.num}${e.sep} ${e.code}`);
+            }
+            return;
+          }
+
+          // Cross-query identical contiguous block dedup (>=3 lines, >=140 chars)
+          if (hasQueryHdr && run.length >= 3) {
+            const firstNum = run[0].num;
+            const lastNum = run[run.length - 1].num;
+            const sigBody = run.map((e) => `${e.num}:${e.code}`).join('\n');
+            if (sigBody.length >= 140) {
+              const bKey = `${b.data.path}\0${firstNum}\0${lastNum}\0${sigBody}`;
+              const prevQ = seenBlocks.get(bKey);
+              if (prevQ && prevQ !== queryIdx) {
+                out.push(`L${firstNum}-L${lastNum}: (= see Q${prevQ})`);
+                return;
+              }
+              if (queryIdx) seenBlocks.set(bKey, queryIdx);
+            }
+          }
+
+          // Compute common leading space indent across non-empty lines in this contiguous block
+          let minSpaces = Infinity;
+          let allSpaces = true;
+          for (const e of run) {
+            if (e.code === '') continue;
+            if (e.indent.includes('\t')) {
+              allSpaces = false;
+              break;
+            }
+            if (e.indent.length < minSpaces) minSpaces = e.indent.length;
+          }
+          const stripN = allSpaces && Number.isFinite(minSpaces) ? minSpaces : 0;
+
+          for (const e of run) {
+            if (e.code === '') {
+              out.push(`${e.marker}${e.num}${e.sep}`);
+            } else {
+              const relIndent = stripN > 0 ? e.indent.slice(stripN) : e.indent;
+              out.push(`${e.marker}${e.num}${e.sep} ${relIndent}${e.code}`);
+            }
+          }
+        };
+
+        let run = [];
+        for (const e of kept) {
+          if (e.kind !== 'code') {
+            emitContextRun(run);
+            run = [];
+            out.push(e.kind === 'enclosing' ? e.text : '...');
+            continue;
+          }
+          if (
+            run.length > 0 &&
+            (!Number.isFinite(e.numInt) || !Number.isFinite(run[run.length - 1].numInt) || e.numInt !== run[run.length - 1].numInt + 1)
+          ) {
+            emitContextRun(run);
+            run = [];
+          }
+          run.push(e);
+        }
+        emitContextRun(run);
+        continue;
+      }
+
+      // Match-only mode: merge identical `:` match bodies, fold XML tag runs, cross-query dedup
       const codeCounts = new Map();
       const codeNums = new Map();
       for (const e of kept) {
@@ -1146,9 +1616,9 @@ export function foldSearchResults(lines, rules, ctx = {}) {
         codeNums.set(e.code, arr);
       }
       const emittedCode = new Set();
-      for (const e of kept) {
+      const emitSingle = (e) => {
         if (e.sep === ':' && (codeCounts.get(e.code) || 0) >= 2) {
-          if (emittedCode.has(e.code)) continue;
+          if (emittedCode.has(e.code)) return;
           emittedCode.add(e.code);
           out.push(`${codeNums.get(e.code).join(',')}: ${e.code}`);
         } else {
@@ -1161,7 +1631,8 @@ export function foldSearchResults(lines, rules, ctx = {}) {
             out.push(`${e.num}${e.sep} ${e.code}`);
           }
         }
-      }
+      };
+      emitWithSearchXmlRuns(kept, out, emitSingle);
     }
     for (const hl of hoistedLines) out.push(hl);
   }

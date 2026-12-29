@@ -16,11 +16,11 @@ import { explainAlreadyFiltered, splitAgySpillFooter, splitRtkRecallFooter } fro
 
 import { ANSI_RE, DIVIDER_RE, collapseTerminalRedraws, foldCarriageReturns, foldLongLine, trimTrailingHorizWs, collapsePaddingOutsideQuotes, collapseDotLeaders, foldLsLongListings, revealHiddenUnicode } from '../rules/terminal.mjs';
 import { redactSecrets, redactCredentialFileMatches, detectHiddenPromptInjection } from '../rules/privacy.mjs';
-import { foldRepeatedDeepPathPrefix, foldRepeatedUrlPrefix, foldRepeatedSymbols, foldRepeatedLiterals, foldDelimitedTableDict, foldRepeatedLinePrefixes, foldGrepByFile, foldSameValueSuffixRuns, foldPathTree, foldDiffHeaders, foldSearchResults } from '../rules/paths-dicts.mjs';
+import { foldRepeatedDeepPathPrefix, foldRepeatedUrlPrefix, foldRepeatedSymbols, foldRepeatedLiterals, foldDelimitedTableDict, foldRepeatedLinePrefixes, foldGrepByFile, foldSameValueSuffixRuns, foldPathTree, foldDiffHeaders, foldGitOps, foldSearchResults } from '../rules/paths-dicts.mjs';
 import { tryCompactJsonBlock, compactEmbeddedJsonBlocks, foldAsciiTables, foldSpaceTables, foldStructRecords, foldXmlTables, foldWebMarkdown } from '../rules/structured.mjs';
 import { foldPipSatisfied, dedupPythonWarnings, foldPytestPassed, foldGradleTasks, foldAptProgress, foldBuildProgress, foldDotnetMsbuild, foldDockerBuildkit, foldTestRunners, foldBlockProgress, foldCompilerDiagnostics } from '../rules/builds-tests.mjs';
-import { foldSyslogHeaders, foldLogcatHeaders, foldIsoLogHeaders, foldAccessLogHeaders, foldGitLog, gitLogShortIds, foldRepeatedLongLines, normalizeLogSignature, foldFsErrorFloods, foldAccidentalUsageWalls, foldNumericTemplates, extractVerbatimHashes, foldCrossOutputRepeats } from '../rules/logs-errors.mjs';
-import { foldPythonTracebacks, foldJvmStackTraces, foldNodeStackTraces, foldPsAndJvmNoise, foldPsProcessRows } from '../rules/stacks-procs.mjs';
+import { foldSyslogHeaders, foldLogcatHeaders, foldIsoLogHeaders, foldAccessLogHeaders, foldGitLog, gitLogShortIds, foldRepeatedLongLines, foldRepeatedBlocks, normalizeLogSignature, foldFsErrorFloods, foldAccidentalUsageWalls, foldNumericTemplates, extractVerbatimHashes, foldCrossOutputRepeats } from '../rules/logs-errors.mjs';
+import { foldPythonTracebacks, foldJvmStackTraces, foldNodeStackTraces, foldPsAndJvmNoise, foldPsProcessRows, foldVirtualMounts } from '../rules/stacks-procs.mjs';
 import { matchUniformHexLine, foldElfLeadingZeros, foldDisasmSelfSymbols, foldDisasmNopSleds, foldDisasmOpcodes, foldJavapBoilerplate } from '../rules/binary-re.mjs';
 import { isDiagnosticLine, rleRepeatedArrayLiterals, foldMiddleToBudget, foldDiffToBudget } from '../rules/budgets.mjs';
 import { extractLineTemplates } from '../rules/line-template.mjs';
@@ -315,11 +315,14 @@ export function createEngine(config = {}, deps = {}) {
     const pureJ = tryCompactJsonBlock(text, mode, allow, { maxChars: jsonBudget });
     if (pureJ) {
       rules.add(pureJ.kind);
+      if (pureJ.bloatStripped) rules.add('json-bloat');
       let body = pureJ.text;
       if (pureJ.kind === 'json-table') {
         if (allow('url-prefix')) body = foldRepeatedUrlPrefix(body, rules);
         needsRawRecall = true;
         body = budgetLines(body.split('\n'), { table: true }).join('\n');
+      } else if (pureJ.kind === 'json-bloat') {
+        needsRawRecall = true;
       }
       const candidate = body + (hadTrailingNewline ? '\n' : '');
       const guard = enforcePostGuards(rawText, candidate, {
@@ -530,6 +533,13 @@ export function createEngine(config = {}, deps = {}) {
             if (gl.usedSmart) needsRawRecall = true;
           }
         }
+        if (allow('git-ops')) {
+          const go = foldGitOps(lines, rules, mode);
+          if (go.folded) {
+            lines = go.lines;
+            if (go.usedSmart) needsRawRecall = true;
+          }
+        }
         if (allow('ls-long')) {
           const ls = foldLsLongListings(lines, rules, mode);
           if (ls.folded) {
@@ -735,6 +745,7 @@ export function createEngine(config = {}, deps = {}) {
         }
       };
       runSmartFold(allow('fs-err-fold'), foldFsErrorFloods, !isDiff);
+      runSmartFold(allow('df-mounts'), foldVirtualMounts, !isDiff);
       if (allow('pip-satisfied')) {
         const before = lines;
         lines = foldPipSatisfied(lines, rules);
@@ -768,7 +779,7 @@ export function createEngine(config = {}, deps = {}) {
       }
       if (allow('array-rle')) lines = rleRepeatedArrayLiterals(lines, rules);
       runSmartFold(allow('xml-table'), foldXmlTables, !isDiff);
-      runSmartFold(allow('numeric-template'), foldNumericTemplates, !isDiff);
+      runSmartFold(allow('repeat-block'), foldRepeatedBlocks, !isDiff);
       if (
         !isDiff &&
         allow('cross-output-dedup') &&
@@ -796,6 +807,13 @@ export function createEngine(config = {}, deps = {}) {
     }
 
     if (!isDiff && allow('prefix-group')) lines = foldRepeatedLinePrefixes(lines, rules);
+    if (!isDiff && mode === 'smart' && allow('numeric-template')) {
+      const nt = foldNumericTemplates(lines, rules);
+      if (nt.folded) {
+        lines = nt.lines;
+        needsRawRecall = true;
+      }
+    }
 
     // Keep validated JSON compaction, but discard conflicting text rewrites.
     // An explicit smart budget may still surface or omit whole log records.
